@@ -1,0 +1,275 @@
+//! Comandos Tauri expuestos al frontend.
+//! Desde React: `import { invoke } from '@tauri-apps/api/core'`
+//! `await invoke('list_cameras')`
+
+use crate::db::{Camera, CameraPreset, DetectionEvent};
+use crate::discovery::{self, DiscoveredCamera};
+use crate::tracker::TrackerManager;
+use crate::visca::{pan_tilt, pan_tilt_home, pan_tilt_stop, recall_preset, set_preset, zoom_stop, zoom_tele, zoom_wide, PtzDirection};
+use crate::visca_client;
+use crate::AppState;
+use serde::Deserialize;
+use tauri::State;
+
+fn err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+// ---------- Cameras ----------
+
+#[tauri::command]
+pub fn list_cameras(state: State<AppState>) -> Result<Vec<Camera>, String> {
+    state.db.list_cameras().map_err(err)
+}
+
+#[tauri::command]
+pub fn get_camera(id: String, state: State<AppState>) -> Result<Option<Camera>, String> {
+    state.db.get_camera(&id).map_err(err)
+}
+
+#[tauri::command]
+pub fn create_camera(camera: Camera, state: State<AppState>) -> Result<Camera, String> {
+    state.db.create_camera(camera).map_err(err)
+}
+
+#[tauri::command]
+pub fn update_camera(camera: Camera, state: State<AppState>) -> Result<(), String> {
+    state.db.update_camera(&camera).map_err(err)
+}
+
+#[tauri::command]
+pub fn delete_camera(id: String, state: State<AppState>) -> Result<(), String> {
+    state.db.delete_camera(&id).map_err(err)
+}
+
+// ---------- PTZ Control ----------
+
+#[derive(Deserialize)]
+pub struct MoveArgs {
+    pub camera_id: String,
+    pub direction: PtzDirection,
+    pub pan_speed: Option<u8>,
+    pub tilt_speed: Option<u8>,
+}
+
+#[tauri::command]
+pub async fn ptz_move(args: MoveArgs, state: State<'_, AppState>) -> Result<(), String> {
+    let cam = state
+        .db
+        .get_camera(&args.camera_id)
+        .map_err(err)?
+        .ok_or_else(|| "Cámara no encontrada".to_string())?;
+    if !cam.ptz_enabled {
+        return Err("PTZ no habilitado en esta cámara".into());
+    }
+    let cmd = pan_tilt(
+        args.direction,
+        args.pan_speed.unwrap_or(12),
+        args.tilt_speed.unwrap_or(12),
+    );
+    visca_client::send(&cam.ip_address, cam.visca_port, &cmd)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn ptz_stop(camera_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let cam = state
+        .db
+        .get_camera(&camera_id)
+        .map_err(err)?
+        .ok_or_else(|| "Cámara no encontrada".to_string())?;
+    visca_client::send(&cam.ip_address, cam.visca_port, &pan_tilt_stop())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn ptz_zoom_in(camera_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let cam = state
+        .db
+        .get_camera(&camera_id)
+        .map_err(err)?
+        .ok_or_else(|| "Cámara no encontrada".to_string())?;
+    visca_client::send(&cam.ip_address, cam.visca_port, &zoom_tele())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn ptz_zoom_out(camera_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let cam = state
+        .db
+        .get_camera(&camera_id)
+        .map_err(err)?
+        .ok_or_else(|| "Cámara no encontrada".to_string())?;
+    visca_client::send(&cam.ip_address, cam.visca_port, &zoom_wide())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn ptz_zoom_stop(camera_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let cam = state
+        .db
+        .get_camera(&camera_id)
+        .map_err(err)?
+        .ok_or_else(|| "Cámara no encontrada".to_string())?;
+    visca_client::send(&cam.ip_address, cam.visca_port, &zoom_stop())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn ptz_home(camera_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let cam = state
+        .db
+        .get_camera(&camera_id)
+        .map_err(err)?
+        .ok_or_else(|| "Cámara no encontrada".to_string())?;
+    visca_client::send(&cam.ip_address, cam.visca_port, &pan_tilt_home())
+        .await
+        .map_err(err)
+}
+
+// ---------- Presets ----------
+
+#[tauri::command]
+pub fn list_presets(camera_id: String, state: State<AppState>) -> Result<Vec<CameraPreset>, String> {
+    state.db.list_presets(&camera_id).map_err(err)
+}
+
+#[derive(Deserialize)]
+pub struct SavePresetArgs {
+    pub camera_id: String,
+    pub preset_number: u8,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[tauri::command]
+pub async fn save_preset(
+    args: SavePresetArgs,
+    state: State<'_, AppState>,
+) -> Result<CameraPreset, String> {
+    let cam = state
+        .db
+        .get_camera(&args.camera_id)
+        .map_err(err)?
+        .ok_or_else(|| "Cámara no encontrada".to_string())?;
+
+    // 1. Guardar en la cámara física
+    visca_client::send(
+        &cam.ip_address,
+        cam.visca_port,
+        &set_preset(args.preset_number),
+    )
+    .await
+    .map_err(err)?;
+
+    // 2. Persistir metadata local
+    state
+        .db
+        .create_preset(CameraPreset {
+            id: String::new(),
+            camera_id: args.camera_id,
+            preset_number: args.preset_number,
+            name: args.name,
+            description: args.description,
+            created_at: chrono::Utc::now(),
+        })
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn recall_preset_cmd(
+    camera_id: String,
+    preset: u8,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let cam = state
+        .db
+        .get_camera(&camera_id)
+        .map_err(err)?
+        .ok_or_else(|| "Cámara no encontrada".to_string())?;
+    visca_client::send(&cam.ip_address, cam.visca_port, &recall_preset(preset))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub fn delete_preset(id: String, state: State<AppState>) -> Result<(), String> {
+    state.db.delete_preset(&id).map_err(err)
+}
+
+// ---------- Tracking ----------
+
+#[tauri::command]
+pub async fn start_tracker(
+    camera_id: String,
+    tracker: State<'_, TrackerManager>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let cam = state
+        .db
+        .get_camera(&camera_id)
+        .map_err(err)?
+        .ok_or_else(|| "Cámara no encontrada".to_string())?;
+    tracker.start(&cam).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn stop_tracker(
+    camera_id: String,
+    tracker: State<'_, TrackerManager>,
+) -> Result<(), String> {
+    tracker.stop(&camera_id).await.map_err(err)
+}
+
+#[tauri::command]
+pub fn is_tracker_running(camera_id: String, tracker: State<TrackerManager>) -> bool {
+    tracker.is_running(&camera_id)
+}
+
+// ---------- Streams ----------
+
+#[tauri::command]
+pub async fn reload_streams(
+    go2rtc: State<'_, crate::go2rtc::Go2rtcManager>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let cams = state.db.list_cameras().map_err(err)?;
+    go2rtc.reload(&cams).await.map_err(err)
+}
+
+#[tauri::command]
+pub fn webrtc_url(slug: String) -> String {
+    format!("{}/api/webrtc?src={}", crate::go2rtc::GO2RTC_API_BASE, slug)
+}
+
+#[tauri::command]
+pub fn webrtc_api_base() -> String {
+    crate::go2rtc::GO2RTC_API_BASE.to_string()
+}
+
+// ---------- Events ----------
+
+#[tauri::command]
+pub fn list_events(
+    camera_slug: Option<String>,
+    label: Option<String>,
+    limit: Option<i64>,
+    state: State<AppState>,
+) -> Result<Vec<DetectionEvent>, String> {
+    state
+        .db
+        .list_events(camera_slug.as_deref(), label.as_deref(), limit.unwrap_or(100))
+        .map_err(err)
+}
+
+// ---------- Discovery ----------
+
+#[tauri::command]
+pub async fn discover_cameras() -> Result<Vec<DiscoveredCamera>, String> {
+    discovery::discover().await.map_err(err)
+}

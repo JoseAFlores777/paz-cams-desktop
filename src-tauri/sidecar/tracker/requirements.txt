@@ -1,0 +1,11 @@
+# Sidecar de detección IA + auto-tracking
+# Python 3.11+ recomendado
+
+# OpenCV con FFmpeg para RTSP (versión headless: no instala Qt, ahorra ~150MB)
+opencv-python-headless==4.10.0.84
+
+# Inferencia YOLOv8 (pesos descargados al primer uso, ~6 MB para yolov8n)
+ultralytics==8.3.40
+
+# Numpy (ultralytics ya lo trae como dep, lo pinneamos para evitar 2.x breaking changes)
+numpy>=1.24,<2.0
