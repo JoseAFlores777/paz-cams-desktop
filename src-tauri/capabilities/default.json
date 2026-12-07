@@ -1,17 +1,9 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permisos de la app",
+  "description": "Solo el IPC básico: la interfaz usa invoke y eventos. Los plugins shell, fs, dialog y store se usan desde Rust, que no pasa por estos permisos.",
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "core:window:default",
-    "core:event:default",
-    "core:path:default",
-    "shell:allow-execute",
-    "shell:allow-kill",
-    "dialog:default",
-    "fs:default",
-    "store:default"
+    "core:default"
   ]
 }
