@@ -364,3 +364,172 @@ fn row_to_event(row: &rusqlite::Row) -> rusqlite::Result<DetectionEvent> {
         clip_path: row.get(11)?,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    //! Contrato de la capa de persistencia. Cubren lo que usa la app de
+    //! `rusqlite` para que una actualización de la librería (o del SQLite
+    //! incluido) no cambie el comportamiento sin que nadie se entere.
+
+    use super::*;
+    use chrono::Duration;
+
+    fn db_en_memoria() -> Db {
+        Db::open(PathBuf::from(":memory:")).expect("abrir DB en memoria")
+    }
+
+    fn camara(slug: &str, nombre: &str) -> Camera {
+        Camera {
+            id: String::new(),
+            slug: slug.to_string(),
+            name: nombre.to_string(),
+            location: "Templo".to_string(),
+            ip_address: "192.168.1.100".to_string(),
+            rtsp_port: 554,
+            visca_port: 1259,
+            rtsp_path: "/1".to_string(),
+            rtsp_user: Some("admin".to_string()),
+            rtsp_password: None,
+            ptz_enabled: true,
+            tracking_enabled: false,
+            active: true,
+            created_at: Utc::now(),
+        }
+    }
+
+    fn evento(slug: &str, label: &str, inicio: DateTime<Utc>) -> DetectionEvent {
+        DetectionEvent {
+            id: String::new(),
+            camera_slug: slug.to_string(),
+            label: label.to_string(),
+            start_time: inicio,
+            end_time: None,
+            top_score: 0.87,
+            bbox_x: 0.1,
+            bbox_y: 0.2,
+            bbox_w: 0.3,
+            bbox_h: 0.4,
+            snapshot_path: None,
+            clip_path: Some("/tmp/clip.mp4".to_string()),
+        }
+    }
+
+    #[test]
+    fn camaras_crear_leer_actualizar_y_borrar() {
+        let db = db_en_memoria();
+        let creada = db.create_camera(camara("altar", "Altar")).unwrap();
+        assert!(!creada.id.is_empty(), "debe asignar un UUID");
+
+        let leida = db.get_camera(&creada.id).unwrap().expect("existe");
+        assert_eq!(leida.slug, "altar");
+        assert_eq!(leida.rtsp_port, 554);
+        assert_eq!(leida.visca_port, 1259);
+        assert_eq!(leida.rtsp_user.as_deref(), Some("admin"));
+        assert_eq!(leida.rtsp_password, None);
+        assert!(leida.ptz_enabled && !leida.tracking_enabled && leida.active);
+        assert_eq!(leida.created_at.timestamp(), creada.created_at.timestamp());
+
+        let mut cambiada = leida.clone();
+        cambiada.name = "Altar principal".to_string();
+        cambiada.tracking_enabled = true;
+        cambiada.rtsp_password = Some("secreta".to_string());
+        db.update_camera(&cambiada).unwrap();
+        let releida = db.get_camera(&creada.id).unwrap().unwrap();
+        assert_eq!(releida.name, "Altar principal");
+        assert!(releida.tracking_enabled);
+        assert_eq!(releida.rtsp_password.as_deref(), Some("secreta"));
+
+        // El borrado es lógico: desaparece del listado pero sigue en la tabla.
+        db.create_camera(camara("coro", "Coro")).unwrap();
+        assert_eq!(db.list_cameras().unwrap().len(), 2);
+        db.delete_camera(&creada.id).unwrap();
+        let activas = db.list_cameras().unwrap();
+        assert_eq!(activas.len(), 1);
+        assert_eq!(activas[0].slug, "coro");
+        assert!(!db.get_camera(&creada.id).unwrap().unwrap().active);
+        assert!(db.get_camera("no-existe").unwrap().is_none());
+    }
+
+    #[test]
+    fn slug_duplicado_falla() {
+        let db = db_en_memoria();
+        db.create_camera(camara("altar", "Altar")).unwrap();
+        assert!(db.create_camera(camara("altar", "Otra")).is_err());
+    }
+
+    #[test]
+    fn presets_se_listan_en_orden_y_se_reemplazan() {
+        let db = db_en_memoria();
+        let cam = db.create_camera(camara("altar", "Altar")).unwrap();
+        let nuevo = |n: u8, nombre: &str| CameraPreset {
+            id: String::new(),
+            camera_id: cam.id.clone(),
+            preset_number: n,
+            name: nombre.to_string(),
+            description: None,
+            created_at: Utc::now(),
+        };
+        db.create_preset(nuevo(5, "Púlpito")).unwrap();
+        let p1 = db.create_preset(nuevo(1, "General")).unwrap();
+
+        let lista = db.list_presets(&cam.id).unwrap();
+        let numeros: Vec<u8> = lista.iter().map(|p| p.preset_number).collect();
+        assert_eq!(numeros, vec![1, 5]);
+
+        // INSERT OR REPLACE: mismo número de preset en la misma cámara reemplaza.
+        db.create_preset(nuevo(1, "Plano general")).unwrap();
+        let lista = db.list_presets(&cam.id).unwrap();
+        assert_eq!(lista.len(), 2);
+        assert_eq!(lista[0].name, "Plano general");
+
+        db.delete_preset(&lista[0].id).unwrap();
+        assert_eq!(db.list_presets(&cam.id).unwrap().len(), 1);
+        db.delete_preset(&p1.id).unwrap(); // ya no existe: no debe fallar
+    }
+
+    #[test]
+    fn eventos_filtran_ordenan_y_respetan_el_limite() {
+        let db = db_en_memoria();
+        let t0 = Utc::now();
+        db.create_event(evento("altar", "person", t0)).unwrap();
+        db.create_event(evento("altar", "person", t0 + Duration::seconds(10))).unwrap();
+        db.create_event(evento("altar", "dog", t0 + Duration::seconds(20))).unwrap();
+        let mut cerrado = evento("coro", "person", t0 + Duration::seconds(30));
+        cerrado.end_time = Some(t0 + Duration::seconds(45));
+        db.create_event(cerrado).unwrap();
+
+        let todos = db.list_events(None, None, 100).unwrap();
+        assert_eq!(todos.len(), 4);
+        assert_eq!(todos[0].camera_slug, "coro", "más reciente primero");
+        assert_eq!(
+            todos[0].end_time.map(|t| t.timestamp()),
+            Some((t0 + Duration::seconds(45)).timestamp())
+        );
+        assert!(todos[1].end_time.is_none());
+        assert!((todos[0].top_score - 0.87).abs() < 1e-6);
+        assert!((todos[0].bbox_h - 0.4).abs() < 1e-6);
+        assert_eq!(todos[0].clip_path.as_deref(), Some("/tmp/clip.mp4"));
+
+        assert_eq!(db.list_events(Some("altar"), None, 100).unwrap().len(), 3);
+        assert_eq!(db.list_events(Some("altar"), Some("person"), 100).unwrap().len(), 2);
+        // El LIMIT se pasa como texto (params_from_iter de Strings).
+        assert_eq!(db.list_events(None, None, 2).unwrap().len(), 2);
+        assert_eq!(db.list_events(Some("altar"), None, 1).unwrap().len(), 1);
+        assert_eq!(db.list_events(Some("altar"), Some("person"), 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn los_datos_persisten_al_reabrir_el_archivo() {
+        let ruta = std::env::temp_dir()
+            .join(format!("paz-cams-test-{}", Uuid::new_v4()))
+            .join("paz-cams.db");
+        {
+            let db = Db::open(ruta.clone()).unwrap();
+            db.create_camera(camara("altar", "Altar")).unwrap();
+        }
+        let db = Db::open(ruta.clone()).unwrap(); // init() es idempotente
+        assert_eq!(db.list_cameras().unwrap().len(), 1);
+        drop(db);
+        std::fs::remove_dir_all(ruta.parent().unwrap()).ok();
+    }
+}
