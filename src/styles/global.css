@@ -552,6 +552,70 @@ video {
 }
 .track-box--followed .track-box__tag { background: #facc15; }
 
+/* Cuadro guía: por dentro deja pasar el mouse (para tocar a otra persona);
+   solo la etiqueta y las esquinas se arrastran. */
+.guide-box {
+  position: absolute;
+  border: 2px dashed rgba(255, 255, 255, 0.75);
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+  z-index: 2;
+}
+.guide-box--out { border-color: #fb923c; }
+.guide-box__tag {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(255, 255, 255, 0.85);
+  color: #001;
+  padding: 1px 8px;
+  border-radius: 0 0 4px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: move;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+}
+.guide-box--out .guide-box__tag { background: #fb923c; }
+.guide-box__handle {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  background: #fff;
+  border: 2px solid #111;
+  border-radius: 3px;
+  pointer-events: auto;
+  touch-action: none;
+}
+.guide-box__handle--nw { left: -8px; top: -8px; cursor: nwse-resize; }
+.guide-box__handle--ne { right: -8px; top: -8px; cursor: nesw-resize; }
+.guide-box__handle--sw { left: -8px; bottom: -8px; cursor: nesw-resize; }
+.guide-box__handle--se { right: -8px; bottom: -8px; cursor: nwse-resize; }
+.aim-dot {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  border-radius: 50%;
+  background: #facc15;
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.7);
+  pointer-events: none;
+  z-index: 2;
+}
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: #22d3ee;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .follow-status {
   display: flex;
   align-items: center;

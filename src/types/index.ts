@@ -90,6 +90,15 @@ export type TrackerMessage =
   | { type: "stopped"; camera_slug: string };
 
 /** Seguimiento de una persona elegida con un clic (evento "follow-state"). */
+/** Cuadro guía del seguimiento, en fracciones del cuadro (0 a 1): mientras
+ *  el punto que se sigue esté dentro, la cámara no se mueve. */
+export interface FollowGuide {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface FollowState {
   camera_slug: string;
   state: "following" | "searching" | "idle";

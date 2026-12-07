@@ -12,13 +12,15 @@
 //! - Si no vuelve, ir al preset de respaldo (el plano general) y soltar.
 //!
 //! El video llega ~0.4 s tarde: cuando el detector ve a la persona centrada,
-//! la cámara ya siguió girando. Y una misma velocidad VISCA corre la imagen
-//! seis veces más con el zoom cerrado que abierto. Sin tener eso en cuenta, con
+//! la cámara ya siguió girando. Una misma velocidad VISCA corre la imagen
+//! seis veces más con el zoom cerrado que abierto. Y la cámara tarda casi
+//! medio segundo en tomar velocidad. Sin tener eso en cuenta, con
 //! zoom la cámara se pasaba, volvía, se volvía a pasar y perdía a la persona.
 //! Por eso la velocidad se decide en "anchos de cuadro por segundo" según el
 //! zoom (que se le pregunta a la cámara), se descuenta lo que la cámara ya se
-//! movió desde que se tomó el cuadro, y después de parar se espera a que el
-//! video la muestre quieta antes de volver a arrancar.
+//! movió desde que se tomó el cuadro (con lo que tarda en acelerar), y
+//! después de parar se espera a que el video la muestre quieta antes de
+//! volver a arrancar.
 //!
 //! La lógica de `Follow` es pura (sin red ni reloj real) para poder probarla.
 //! `AutoTracker` la conecta con los mensajes del tracker y con VISCA.
@@ -29,19 +31,27 @@ use crate::visca::{
     pan_tilt, pan_tilt_stop, parse_zoom_position, recall_preset, zoom_inquiry, PtzDirection,
 };
 use crate::visca_client;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
-/// Cuánto puede alejarse del centro el punto de mira (en fracción del
-/// cuadro, el centro es 0 y el borde 0.5) antes de mover la cámara. Al
-/// moverse, la cámara sigue hasta dejarlo a la mitad de esta distancia.
+/// El cuadro guía de fábrica: el punto de mira puede alejarse del centro
+/// hasta 0.12 del ancho y 0.25 del alto (el centro es 0 y el borde 0.5)
+/// antes de mover la cámara. En vertical se tolera más: inclinar la cámara
+/// se nota mucho en pantalla.
 const DEAD_X: f32 = 0.12;
-/// En vertical se tolera más: inclinar la cámara se nota mucho en pantalla.
 const DEAD_Y: f32 = 0.25;
+/// Al moverse, la cámara sigue hasta dejar el punto de mira a esta
+/// distancia del centro del cuadro guía (o a la mitad del cuadro, si es más
+/// chico).
+const STOP_X: f32 = 0.06;
+const STOP_Y: f32 = 0.125;
+/// El cuadro guía más chico que se acepta: con uno menor la cámara no
+/// pararía nunca.
+const GUIDE_MIN: f32 = 0.1;
 /// Velocidades VISCA máximas (la cámara acepta 1-24 en pan y 1-20 en tilt).
 /// Pasado ~16 casi no gira más rápido, y frena mucho más tarde.
 const MAX_SPEED_PAN: u8 = 18;
@@ -108,6 +118,11 @@ const FRAME_AGE: Duration = Duration::from_millis(400);
 /// Lo que tarda en notarse una orden de movimiento, y una de parar.
 const MOVE_DELAY: Duration = Duration::from_millis(150);
 const STOP_DELAY: Duration = Duration::from_millis(100);
+/// La cámara no arranca a la velocidad pedida: acelera ~2000 unidades por
+/// segundo cada segundo (a la velocidad 14 llega en ~0.4 s, y una orden de
+/// 0.3 s apenas la mueve una octava parte de lo que diría la tabla). Frenar
+/// sí es casi inmediato. Medido en pan el 2026-12-07; se supone igual en tilt.
+const ACCEL: f32 = 2000.0;
 /// Velocidad de la imagen (anchos de cuadro por segundo) por cada ancho de
 /// distancia al centro...
 const GAIN: f32 = 1.5;
@@ -120,6 +135,11 @@ const MAX_IMAGE_SPEED: f32 = 2.8;
 /// la cámara quieta, salvo que la persona ya esté lejos.
 const SETTLE: Duration = Duration::from_millis(600);
 const SETTLE_UNLESS_BEYOND: f32 = 0.3;
+/// Al volver al centro del cuadro guía, la cámara suele quedarse corta (por
+/// el margen de calibración). Quieta, la acerca de nuevo, despacio y siempre
+/// hacia el mismo lado, hasta que el punto quede a esta distancia de donde
+/// para al moverse.
+const RETURN_SLACK: f32 = 0.02;
 /// La velocidad de la persona se estima con los cuadros de los últimos
 /// 0.6 s: con menos de 6 cuadros o 0.3 s, no se estima. Y también con los
 /// del último cuarto de segundo: si ahí va más lento (se está deteniendo),
@@ -224,9 +244,49 @@ pub struct Follow {
     history: Vec<Effective>,
     /// Cuándo se detuvo cada eje (pan, tilt) por última vez.
     axis_stopped_at: [Option<Instant>; 2],
-    /// Los últimos cuadros de la persona: (cuándo se tomó, distancia al
-    /// centro en x, en y), para estimar hacia dónde camina.
+    /// El eje está llevando el punto de vuelta al centro del cuadro guía, y
+    /// hacia qué lado gira para eso (positivo o no). Quieto, sigue
+    /// acercándolo hasta dejarlo cerca del centro.
+    returning: [Option<bool>; 2],
+    /// Los últimos cuadros de la persona: (cuándo se tomó, dónde estaba el
+    /// punto de mira en x, en y), para estimar hacia dónde camina.
     samples: Vec<(Instant, f32, f32)>,
+    guide: Guide,
+}
+
+/// Cuadro guía, en fracciones del cuadro: mientras el punto que se sigue
+/// (el pecho, o el centro de un objeto) esté dentro, la cámara no se mueve;
+/// si sale, lo vuelve a llevar al centro del cuadro. Lo dibuja y ajusta el
+/// operador sobre el video.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Guide {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Default for Guide {
+    fn default() -> Self {
+        Guide { x: 0.5 - DEAD_X, y: 0.5 - DEAD_Y, w: 2.0 * DEAD_X, h: 2.0 * DEAD_Y }
+    }
+}
+
+impl Guide {
+    /// Lo deja dentro del cuadro y no más chico que `GUIDE_MIN`. Si viene
+    /// roto, el de fábrica.
+    pub fn clamped(self) -> Guide {
+        if ![self.x, self.y, self.w, self.h].iter().all(|v| v.is_finite()) {
+            return Guide::default();
+        }
+        let w = self.w.clamp(GUIDE_MIN, 1.0);
+        let h = self.h.clamp(GUIDE_MIN, 1.0);
+        Guide { x: self.x.clamp(0.0, 1.0 - w), y: self.y.clamp(0.0, 1.0 - h), w, h }
+    }
+
+    fn center(&self) -> (f32, f32) {
+        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
 }
 
 /// Desde `from`, la cámara gira a `pan` y `tilt` unidades por segundo
@@ -261,13 +321,22 @@ impl Follow {
             zoom: None,
             history: Vec::new(),
             axis_stopped_at: [None, None],
+            returning: [None, None],
             samples: Vec::new(),
+            guide: Guide::default(),
         })
     }
 
     /// La posición del zoom que contestó la cámara.
     pub fn set_zoom(&mut self, zoom: u16) {
         self.zoom = Some(zoom);
+    }
+
+    /// Cambia el cuadro guía (también a mitad de un seguimiento).
+    pub fn set_guide(&mut self, guide: Guide) {
+        self.guide = guide.clamped();
+        // Con el cuadro nuevo, cuenta solo si el punto queda fuera.
+        self.returning = [None, None];
     }
 
     pub fn target_id(&self) -> u32 {
@@ -377,10 +446,12 @@ impl Follow {
 
     /// Hacia dónde mover la cámara para centrar a la persona, o `None` si ya
     /// está bien encuadrada (o hay que esperar a que el video se ponga al día).
-    fn desired_motion(&self, now: Instant) -> Option<Motion> {
+    fn desired_motion(&mut self, now: Instant) -> Option<Motion> {
         let (ex, ey) = self.predicted_error(now);
+        let (fx, fy) = self.frame_error();
         let (vx, vy) = self.person_velocity();
         let (kx, ky) = self.image_per_unit();
+        let (dead_x, dead_y) = (self.guide.w / 2.0, self.guide.h / 2.0);
 
         let (moving_x, moving_y) = match self.sent {
             Sent::Moving(m) => {
@@ -390,15 +461,33 @@ impl Follow {
             }
             _ => (None, None),
         };
-        let horiz = axis_command(
-            Axis { error: ex, velocity: vx, dead: DEAD_X, image_per_unit: kx, max_speed: MAX_SPEED_PAN },
+        let horiz = self.axis(
+            0,
+            Axis {
+                error: ex,
+                velocity: vx,
+                dead: dead_x,
+                stop: (dead_x / 2.0).min(STOP_X),
+                image_per_unit: kx,
+                max_speed: MAX_SPEED_PAN,
+            },
+            fx,
             moving_x,
-            self.settling(0, now),
+            now,
         );
-        let vert = axis_command(
-            Axis { error: ey, velocity: vy, dead: DEAD_Y, image_per_unit: ky, max_speed: MAX_SPEED_TILT },
+        let vert = self.axis(
+            1,
+            Axis {
+                error: ey,
+                velocity: vy,
+                dead: dead_y,
+                stop: (dead_y / 2.0).min(STOP_Y),
+                image_per_unit: ky,
+                max_speed: MAX_SPEED_TILT,
+            },
+            fy,
             moving_y,
-            self.settling(1, now),
+            now,
         );
 
         let direction = match (horiz.map(|h| h.0), vert.map(|v| v.0)) {
@@ -421,6 +510,38 @@ impl Follow {
         })
     }
 
+    /// Qué hacer con un eje, y si queda volviendo al centro del cuadro guía:
+    /// empieza a volver cuando arranca quieto; termina cuando, quieto y con
+    /// el video al día, el cuadro muestra el punto cerca del centro o del
+    /// otro lado. Lo que se estima que camina no cuenta para terminar: si el
+    /// video llega más tarde de lo calculado, al parar la imagen todavía se
+    /// corre y parece que la persona camina hacia el centro.
+    fn axis(
+        &mut self,
+        i: usize,
+        a: Axis,
+        frame_error: f32,
+        moving: Option<bool>,
+        now: Instant,
+    ) -> Option<(bool, u8)> {
+        let settling = self.settling(i, now);
+        let command = axis_command(a, moving, self.returning[i], settling);
+        if moving.is_none() {
+            match (command, self.returning[i]) {
+                (Some((positive, _)), _) => self.returning[i] = Some(positive),
+                (None, Some(positive))
+                    if !settling
+                        && (frame_error.abs() <= a.stop + RETURN_SLACK
+                            || (frame_error > 0.0) != positive) =>
+                {
+                    self.returning[i] = None;
+                }
+                _ => {}
+            }
+        }
+        command
+    }
+
     /// Cuánto le falta a la persona para estar centrada (fracción del cuadro,
     /// positivo a la derecha y abajo) cuando la próxima orden haga efecto: lo
     /// que muestra el cuadro menos lo que la cámara giró desde que se tomó.
@@ -434,12 +555,20 @@ impl Follow {
         (ex + vx * ahead - kx * pan, ey + vy * ahead - ky * tilt)
     }
 
-    /// Distancia de la persona al centro en el último cuadro (fracción del
-    /// cuadro, positivo a la derecha y abajo).
+    /// Distancia del punto de mira al centro del cuadro guía en el último
+    /// cuadro (fracción del cuadro, positivo a la derecha y abajo).
     fn frame_error(&self) -> (f32, f32) {
+        let (ax, ay) = self.aim_point();
+        let (gx, gy) = self.guide.center();
+        (ax - gx, ay - gy)
+    }
+
+    /// Dónde está el punto de mira en el último cuadro: el pecho de una
+    /// persona, el centro de un objeto.
+    fn aim_point(&self) -> (f32, f32) {
         let b = self.last_box;
         let aim_y = if self.label == "person" { PERSON_AIM_Y } else { 0.5 };
-        (b.x + b.w / 2.0 - 0.5, b.y + b.h * aim_y - 0.5)
+        (b.x + b.w / 2.0, b.y + b.h * aim_y)
     }
 
     fn add_sample(&mut self, now: Instant) {
@@ -448,8 +577,8 @@ impl Follow {
         if self.samples.last().is_some_and(|(t, ..)| taken.duration_since(*t) > STOP_AFTER) {
             self.samples.clear();
         }
-        let (ex, ey) = self.frame_error();
-        self.samples.push((taken, ex, ey));
+        let (ax, ay) = self.aim_point();
+        self.samples.push((taken, ax, ay));
         while self.samples.first().is_some_and(|(t, ..)| taken.duration_since(*t) > VELOCITY_WINDOW) {
             self.samples.remove(0);
         }
@@ -470,9 +599,9 @@ impl Follow {
         let (kx, ky) = self.image_per_unit();
         let points: Vec<(f32, f32, f32)> = s
             .iter()
-            .map(|(t, ex, ey)| {
+            .map(|(t, ax, ay)| {
                 let (pan, tilt) = self.turned_between(first, *t);
-                (t.duration_since(first).as_secs_f32(), ex + kx * pan, ey + ky * tilt)
+                (t.duration_since(first).as_secs_f32(), ax + kx * pan, ay + ky * tilt)
             })
             .collect();
         let last = points[points.len() - 1].0;
@@ -493,17 +622,22 @@ impl Follow {
     }
 
     /// Unidades que giró la cámara (pan, tilt) entre `t0` y `t1`, según lo
-    /// mandado.
+    /// mandado y lo que tarda en tomar velocidad.
     fn turned_between(&self, t0: Instant, t1: Instant) -> (f32, f32) {
+        let secs = |from: Instant, to: Instant| to.saturating_duration_since(from).as_secs_f32();
         let mut total = (0.0, 0.0);
+        // Velocidad real al empezar cada tramo; lo guardado empieza quieto
+        // (o lleva ya más de un segundo así, y la rampa no cuenta).
+        let mut speed = (0.0, 0.0);
         for (i, e) in self.history.iter().enumerate() {
-            let start = e.from.max(t0);
-            let end = self.history.get(i + 1).map_or(t1, |next| next.from.min(t1));
-            if end > start {
-                let secs = end.duration_since(start).as_secs_f32();
-                total.0 += e.pan * secs;
-                total.1 += e.tilt * secs;
+            let end = self.history.get(i + 1).map_or(t1, |next| next.from);
+            let (a, b) = (secs(e.from, t0), secs(e.from, end.min(t1)));
+            if b > a {
+                total.0 += ramp_distance(speed.0, e.pan, b) - ramp_distance(speed.0, e.pan, a);
+                total.1 += ramp_distance(speed.1, e.tilt, b) - ramp_distance(speed.1, e.tilt, a);
             }
+            let len = secs(e.from, end);
+            speed = (ramp_speed(speed.0, e.pan, len), ramp_speed(speed.1, e.tilt, len));
         }
         total
     }
@@ -576,22 +710,36 @@ struct Axis {
     error: f32,
     /// Velocidad de la persona (fracción del cuadro por segundo).
     velocity: f32,
+    /// Hasta dónde puede alejarse sin mover la cámara (medio cuadro guía).
     dead: f32,
+    /// Ya en movimiento, a qué distancia del centro se detiene.
+    stop: f32,
     image_per_unit: f32,
     max_speed: u8,
 }
 
 /// Si un eje debe moverse: (hacia el lado positivo, velocidad VISCA).
-/// `moving` es el sentido en que ya gira (positivo o no), si gira.
-/// Histéresis: un eje en movimiento sigue hasta la mitad de la zona muerta,
-/// o mientras la persona siga caminando hacia ese lado; uno quieto arranca
-/// solo al salir de ella, y recién detenido espera a que el video se ponga al
-/// día, salvo que la persona ya esté lejos. Para cambiar de sentido, primero
-/// se detiene. La velocidad es la de la persona
+/// `moving` es el sentido en que ya gira (positivo o no), si gira, y
+/// `returning` hacia dónde giraba para volver al centro, si no terminó.
+/// Histéresis: un eje quieto arranca solo cuando el punto sale del cuadro
+/// guía; en movimiento sigue hasta dejarlo cerca del centro del cuadro, o
+/// mientras la persona siga caminando hacia ese lado. Si quedó corto, quieto
+/// lo sigue acercando, pero nunca hacia el otro lado. Recién detenido espera
+/// a que el video se ponga al día, salvo que la persona ya esté lejos. Para
+/// cambiar de sentido, primero se detiene. La velocidad es la de la persona
 /// más una corrección según la distancia al centro.
-fn axis_command(a: Axis, moving: Option<bool>, settling: bool) -> Option<(bool, u8)> {
+fn axis_command(
+    a: Axis,
+    moving: Option<bool>,
+    returning: Option<bool>,
+    settling: bool,
+) -> Option<(bool, u8)> {
     let e = a.error;
-    let limit = if moving.is_some() { a.dead / 2.0 } else { a.dead };
+    let limit = match (moving, returning) {
+        (Some(_), _) => a.stop,
+        (None, Some(positive)) if (e > 0.0) == positive => a.stop + RETURN_SLACK,
+        (None, _) => a.dead,
+    };
     let off = e.abs() > limit;
     let walking_along = moving.is_some_and(|positive| {
         a.velocity.abs() >= WALKING && (a.velocity > 0.0) == positive
@@ -666,6 +814,34 @@ fn units_per_s(speed: u8) -> f32 {
         }
     }
     last.1
+}
+
+/// Desde qué velocidad acelera la cámara para llegar a `target` yendo a
+/// `speed`: para frenar no hay rampa, y para dar la vuelta parte de quieta.
+fn ramp_start(speed: f32, target: f32) -> f32 {
+    if speed * target < 0.0 {
+        0.0
+    } else if target.abs() <= speed.abs() {
+        target
+    } else {
+        speed
+    }
+}
+
+/// Velocidad real `secs` segundos después de pedir `target` yendo a `speed`.
+fn ramp_speed(speed: f32, target: f32, secs: f32) -> f32 {
+    let start = ramp_start(speed, target);
+    let gap = target - start;
+    start + gap.signum() * (ACCEL * secs).min(gap.abs())
+}
+
+/// Unidades que gira en los primeros `secs` segundos después de pedir
+/// `target` yendo a `speed`.
+fn ramp_distance(speed: f32, target: f32, secs: f32) -> f32 {
+    let start = ramp_start(speed, target);
+    let gap = target - start;
+    let ramp = (gap.abs() / ACCEL).min(secs);
+    start * ramp + gap.signum() * ACCEL * ramp * ramp / 2.0 + target * (secs - ramp)
 }
 
 /// La velocidad VISCA que más se acerca a `units` por segundo.
@@ -817,6 +993,7 @@ impl AutoTracker {
         camera: &Camera,
         track_id: u32,
         lost_preset: Option<u8>,
+        guide: Guide,
     ) -> Result<(), String> {
         if !camera.ptz_enabled {
             return Err("Esta cámara no tiene el PTZ habilitado.".into());
@@ -827,8 +1004,9 @@ impl AutoTracker {
             Some((at, objects)) if now.duration_since(*at) < Duration::from_secs(2) => objects,
             _ => return Err("El detector no está mandando imagen de esta cámara.".into()),
         };
-        let follow = Follow::start(objects, track_id, lost_preset, now)
+        let mut follow = Follow::start(objects, track_id, lost_preset, now)
             .ok_or_else(|| "Esa persona ya no está en pantalla.".to_string())?;
+        follow.set_guide(guide);
         log::info!("Siguiendo a #{} en {}", track_id, camera.slug);
         self.ask_zoom(&camera.slug, &camera.ip_address, camera.visca_port);
         inner.follows.insert(
@@ -843,6 +1021,13 @@ impl AutoTracker {
         );
         self.emit_state(&inner, &camera.slug);
         Ok(())
+    }
+
+    /// Cambia el cuadro guía del seguimiento en curso, si hay uno.
+    pub async fn set_guide(&self, slug: &str, guide: Guide) {
+        if let Some(slot) = self.inner.lock().await.follows.get_mut(slug) {
+            slot.follow.set_guide(guide);
+        }
     }
 
     /// Deja de seguir. Si la cámara se estaba moviendo por el seguimiento, la
@@ -986,6 +1171,7 @@ mod tests {
             error,
             velocity,
             dead: DEAD_X,
+            stop: STOP_X,
             image_per_unit: image_per_unit(0x1072),
             max_speed: MAX_SPEED_PAN,
         }
@@ -994,40 +1180,179 @@ mod tests {
     #[test]
     fn histeresis_sigue_moviendo_hasta_acercarse_al_centro() {
         // Quieta: no arranca dentro de la zona muerta.
-        assert!(axis_command(pan(0.10, 0.0), None, false).is_none());
-        assert!(axis_command(pan(0.15, 0.0), None, false).is_some());
+        assert!(axis_command(pan(0.10, 0.0), None, None, false).is_none());
+        assert!(axis_command(pan(0.15, 0.0), None, None, false).is_some());
         // En movimiento: sigue hasta la mitad de la zona muerta.
-        assert_eq!(axis_command(pan(0.08, 0.0), Some(true), false).map(|c| c.0), Some(true));
-        assert_eq!(axis_command(pan(-0.08, 0.0), Some(false), false).map(|c| c.0), Some(false));
-        assert!(axis_command(pan(0.05, 0.0), Some(true), false).is_none());
+        assert_eq!(axis_command(pan(0.08, 0.0), Some(true), None, false).map(|c| c.0), Some(true));
+        assert_eq!(axis_command(pan(-0.08, 0.0), Some(false), None, false).map(|c| c.0), Some(false));
+        assert!(axis_command(pan(0.05, 0.0), Some(true), None, false).is_none());
+    }
+
+    #[test]
+    fn la_camara_tarda_en_tomar_velocidad() {
+        // De quieta a 807 u/s: en 0.2 s gira 40 unidades, no 161.
+        assert!((ramp_distance(0.0, 807.0, 0.2) - 40.0).abs() < 0.01);
+        assert!((ramp_speed(0.0, 807.0, 0.2) - 400.0).abs() < 0.01);
+        // Ya en velocidad, gira a la velocidad de la tabla.
+        assert!((ramp_distance(807.0, 807.0, 0.5) - 403.5).abs() < 0.01);
+        // Pasada la rampa, lo que perdió al arrancar: 807² / (2 * 2000).
+        let perdido = 807.0 * 807.0 / (2.0 * ACCEL);
+        assert!((ramp_distance(0.0, 807.0, 1.0) - (807.0 - perdido)).abs() < 0.01);
+        // Frenar y parar son de golpe; dar la vuelta empieza de cero.
+        assert_eq!(ramp_speed(807.0, 0.0, 0.01), 0.0);
+        assert_eq!(ramp_speed(807.0, 300.0, 0.01), 300.0);
+        assert!((ramp_speed(-300.0, 300.0, 0.1) - 200.0).abs() < 0.01);
+        assert!((ramp_distance(0.0, -807.0, 0.2) + 40.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn si_quedo_corta_la_sigue_acercando_al_centro() {
+        // Dentro del cuadro (0.09 < 0.12) pero volviendo hacia la derecha y
+        // lejos del centro: quieta, la acerca de nuevo.
+        assert_eq!(axis_command(pan(0.09, 0.0), None, Some(true), false).map(|c| c.0), Some(true));
+        // Ya cerca del centro, o si se pasó al otro lado: no la toca.
+        assert!(axis_command(pan(0.07, 0.0), None, Some(true), false).is_none());
+        assert!(axis_command(pan(-0.09, 0.0), None, Some(true), false).is_none());
+        // Sin estar volviendo, dentro del cuadro no se mueve.
+        assert!(axis_command(pan(0.09, 0.0), None, None, false).is_none());
+        // Recién detenida espera al video.
+        assert!(axis_command(pan(0.09, 0.0), None, Some(true), true).is_none());
+    }
+
+    #[test]
+    fn termina_de_volver_salvo_que_cambie_el_cuadro_guia() {
+        let t0 = Instant::now();
+        let fuera = [person(1, 0.7, 0.5)];
+        let mut f = Follow::start(&fuera, 1, None, t0).unwrap();
+        f.set_zoom(0x1072);
+        // Sale del cuadro: arranca a la derecha y queda volviendo.
+        let Command::Move(m) = f.on_frame(&fuera, ms(t0, 33)).commands[0] else {
+            panic!("debía moverse");
+        };
+        assert_eq!(m.direction, PtzDirection::Right);
+        assert_eq!(f.returning, [Some(true), None]);
+        // Mucho después, quieta y con el video al día, quedó a 0.09 del
+        // centro (dentro del cuadro): la sigue acercando.
+        f.mark_sent(Sent::Stopped, ms(t0, 400));
+        let corta = [person(1, 0.59, 0.5)];
+        let step = f.on_frame(&corta, ms(t0, 3000));
+        assert!(matches!(step.commands[..], [Command::Move(m)] if m.direction == PtzDirection::Right));
+        // Ya cerca del centro: para y deja de volver.
+        f.mark_sent(Sent::Stopped, ms(t0, 3100));
+        let cerca = [person(1, 0.56, 0.5)];
+        assert!(f.on_frame(&cerca, ms(t0, 6000)).commands.is_empty());
+        assert_eq!(f.returning, [None, None]);
+        // Si parece caminar hacia el centro (la imagen todavía se corría
+        // cuando se tomó el cuadro), no la mueve, pero sigue volviendo.
+        f.returning = [Some(true), None];
+        let hacia_el_centro = Axis { error: 0.03, ..pan(0.09, -0.11) };
+        assert!(f.axis(0, hacia_el_centro, 0.09, None, ms(t0, 7000)).is_none());
+        assert_eq!(f.returning, [Some(true), None]);
+        // Un cuadro guía nuevo olvida que estaba volviendo: si el punto queda
+        // dentro, no se mueve.
+        f.returning = [Some(true), None];
+        f.set_guide(Guide::default());
+        assert!(f.on_frame(&corta, ms(t0, 9000)).commands.is_empty());
+    }
+
+    #[test]
+    fn el_cuadro_guia_de_fabrica_es_la_zona_de_siempre() {
+        let g = Guide::default();
+        assert!((g.x - 0.38).abs() < 1e-6 && (g.w - 0.24).abs() < 1e-6);
+        assert!((g.y - 0.25).abs() < 1e-6 && (g.h - 0.5).abs() < 1e-6);
+        assert_eq!(g.clamped(), g);
+    }
+
+    #[test]
+    fn el_cuadro_guia_se_ajusta_al_cuadro() {
+        // Muy chico: se agranda al mínimo.
+        let g = Guide { x: 0.5, y: 0.5, w: 0.01, h: 0.02 }.clamped();
+        assert_eq!((g.w, g.h), (GUIDE_MIN, GUIDE_MIN));
+        // Salido del cuadro: se mete.
+        let g = Guide { x: 0.8, y: -0.2, w: 0.4, h: 0.3 }.clamped();
+        assert!((g.x - 0.6).abs() < 1e-6 && g.y == 0.0);
+        // Roto: el de fábrica.
+        assert_eq!(Guide { x: f32::NAN, y: 0.0, w: 0.2, h: 0.2 }.clamped(), Guide::default());
+    }
+
+    #[test]
+    fn no_se_mueve_mientras_este_dentro_del_cuadro_guia() {
+        let t0 = Instant::now();
+        let ancho = Guide { x: 0.2, y: 0.2, w: 0.6, h: 0.6 };
+        // Dentro (0.75, el cuadro llega a 0.8): solo el alto del principio.
+        let objs = [person(1, 0.75, 0.5)];
+        let mut f = Follow::start(&objs, 1, None, t0).unwrap();
+        f.set_guide(ancho);
+        assert_eq!(f.on_frame(&objs, ms(t0, 33)).commands, vec![Command::Stop]);
+        // Fuera: la mueve hacia ese lado.
+        let objs = [person(1, 0.85, 0.5)];
+        let mut f = Follow::start(&objs, 1, None, t0).unwrap();
+        f.set_guide(ancho);
+        let Command::Move(m) = f.on_frame(&objs, ms(t0, 33)).commands[0] else {
+            panic!("debía moverse");
+        };
+        assert_eq!(m.direction, PtzDirection::Right);
+    }
+
+    #[test]
+    fn el_cuadro_guia_puede_ir_a_un_lado() {
+        let t0 = Instant::now();
+        let derecha = Guide { x: 0.6, y: 0.25, w: 0.3, h: 0.5 };
+        // Centrada en pantalla queda a la izquierda del cuadro: la cámara
+        // gira a la izquierda, y así la persona se corre a la derecha.
+        let objs = [person(1, 0.5, 0.5)];
+        let mut f = Follow::start(&objs, 1, None, t0).unwrap();
+        f.set_guide(derecha);
+        let Command::Move(m) = f.on_frame(&objs, ms(t0, 33)).commands[0] else {
+            panic!("debía moverse");
+        };
+        assert_eq!(m.direction, PtzDirection::Left);
+        // En el centro del cuadro: quieta.
+        let objs = [person(1, 0.75, 0.5)];
+        let mut f = Follow::start(&objs, 1, None, t0).unwrap();
+        f.set_guide(derecha);
+        assert_eq!(f.on_frame(&objs, ms(t0, 33)).commands, vec![Command::Stop]);
+    }
+
+    #[test]
+    fn con_un_cuadro_grande_vuelve_hasta_cerca_de_su_centro() {
+        let t0 = Instant::now();
+        let mut f = Follow::start(&[person(1, 0.6, 0.5)], 1, None, t0).unwrap();
+        f.set_guide(Guide { x: 0.2, y: 0.2, w: 0.6, h: 0.6 });
+        f.sent = Sent::Moving(Motion { direction: PtzDirection::Right, pan_speed: 5, tilt_speed: 1 });
+        // Ya dentro del cuadro (0.1 del centro), pero lejos del centro: sigue.
+        assert!(f.desired_motion(t0).is_some());
+        // Cerca del centro: para.
+        f.last_box = BBox::of(&person(1, 0.55, 0.5));
+        assert!(f.desired_motion(t0).is_none());
     }
 
     #[test]
     fn acompana_a_quien_camina_aunque_este_centrada() {
         // Centrada, pero caminando hacia donde ya gira: sigue a su paso.
-        let (right, speed) = axis_command(pan(0.0, 0.3), Some(true), false).unwrap();
+        let (right, speed) = axis_command(pan(0.0, 0.3), Some(true), None, false).unwrap();
         assert!(right);
         assert_eq!(speed, speed_for(0.3 / image_per_unit(0x1072), MAX_SPEED_PAN));
         // Caminando hacia el otro lado o muy despacio: para.
-        assert!(axis_command(pan(0.0, -0.3), Some(true), false).is_none());
-        assert!(axis_command(pan(0.0, 0.05), Some(true), false).is_none());
+        assert!(axis_command(pan(0.0, -0.3), Some(true), None, false).is_none());
+        assert!(axis_command(pan(0.0, 0.05), Some(true), None, false).is_none());
         // Si se pasó, no da la vuelta de una: para.
-        assert!(axis_command(pan(-0.2, 0.0), Some(true), false).is_none());
-        assert_eq!(axis_command(pan(-0.2, 0.0), None, false).map(|c| c.0), Some(false));
+        assert!(axis_command(pan(-0.2, 0.0), Some(true), None, false).is_none());
+        assert_eq!(axis_command(pan(-0.2, 0.0), None, None, false).map(|c| c.0), Some(false));
         // Con todo el zoom, aunque pida menos que la velocidad 1, va a 1.
         let lenta = Axis { image_per_unit: image_per_unit(0x4000) * 3.0, ..pan(0.13, 0.0) };
-        assert_eq!(axis_command(lenta, None, false), Some((true, 1)));
+        assert_eq!(axis_command(lenta, None, None, false), Some((true, 1)));
         // Quieta y centrada no arranca solo porque camine: lo hará cuando
         // salga de la zona muerta (el error ya cuenta hacia dónde va).
-        assert!(axis_command(pan(0.0, 0.3), None, false).is_none());
+        assert!(axis_command(pan(0.0, 0.3), None, None, false).is_none());
     }
 
     #[test]
     fn tras_parar_espera_al_video_salvo_que_se_aleje() {
         // Recién detenida, un desvío moderado no la mueve...
-        assert!(axis_command(pan(0.2, 0.0), None, true).is_none());
+        assert!(axis_command(pan(0.2, 0.0), None, None, true).is_none());
         // ...uno grande sí.
-        assert!(axis_command(pan(0.35, 0.0), None, true).is_some());
+        assert!(axis_command(pan(0.35, 0.0), None, None, true).is_some());
 
         let t0 = Instant::now();
         let mut f = Follow::start(&[person(1, 0.8, 0.5)], 1, None, t0).unwrap();
@@ -1074,9 +1399,10 @@ mod tests {
             panic!("debía moverse");
         };
         // 300 ms después el video (atrasado) todavía la muestra igual, pero la
-        // cámara lleva girando desde los 150 ms y seguirá hasta los 450.
+        // cámara lleva girando desde los 150 ms y seguirá hasta los 450,
+        // tomando velocidad.
         let (ex, ey) = f.predicted_error(ms(t0, 300));
-        let girado = units_per_s(m.pan_speed) * 0.3;
+        let girado = ramp_distance(0.0, units_per_s(m.pan_speed), 0.3);
         let esperado = 0.3 - f.image_per_unit().0 * girado;
         assert!((ex - esperado).abs() < 1e-3, "{ex} vs {esperado}");
         assert!(ex < 0.3);
@@ -1297,14 +1623,44 @@ mod tests {
         }
     }
 
+    /// Cómo se porta la cámara simulada.
+    #[derive(Clone, Copy)]
+    struct Cam {
+        /// Cuánto corre la imagen respecto de la tabla (otra cámara, otro
+        /// lente).
+        ratio: f32,
+        /// Aceleración (unidades por segundo cada segundo).
+        accel: f32,
+        /// Cuánto tarde ve el detector cada cuadro (ms).
+        lag: u64,
+    }
+
+    /// La PTZOptics de prueba: 1900 es la aceleración que mejor explica lo
+    /// medido.
+    const MEASURED: Cam = Cam { ratio: 1.0, accel: 1900.0, lag: 400 };
+
     /// Lazo cerrado contra una cámara que se porta como la PTZOptics medida:
-    /// la orden se nota a los 150 ms (el alto a los 100 ms), gira según la
-    /// tabla de velocidades y el detector ve cada cuadro 400 ms tarde, a 30
-    /// cuadros por segundo, con la caja temblando ~0.01 del cuadro. `ratio`
-    /// hace que la imagen corra más o menos que en la tabla (otra cámara,
-    /// otro lente). `target(t)` es dónde está la persona, en unidades de pan,
-    /// a los `t` segundos.
+    /// la orden se nota a los 150 ms (el alto a los 100 ms), acelera hasta la
+    /// velocidad de la tabla, frena de golpe y el detector ve cada cuadro
+    /// 400 ms tarde, a 30 cuadros por segundo, con la caja temblando ~0.01
+    /// del cuadro. `ratio` hace que la imagen corra más o menos que en la
+    /// tabla (otra cámara, otro lente). `target(t)` es dónde está la persona,
+    /// en unidades de pan, a los `t` segundos.
     fn simulate(zoom: u16, ratio: f32, secs: u64, target: impl Fn(f32) -> f32) -> Sim {
+        simulate_with(zoom, Cam { ratio, ..MEASURED }, secs, Guide::default(), target)
+    }
+
+    /// Como `simulate`, con otra cámara y otro cuadro guía; los errores se
+    /// miden desde su centro.
+    fn simulate_with(
+        zoom: u16,
+        cam_kind: Cam,
+        secs: u64,
+        guide: Guide,
+        target: impl Fn(f32) -> f32,
+    ) -> Sim {
+        let Cam { ratio, accel, lag } = cam_kind;
+        let (gx, _) = guide.center();
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut jitter = move || {
             // Suma de tres uniformes: casi normal, desviación 0.01.
@@ -1319,28 +1675,35 @@ mod tests {
         };
         let t0 = Instant::now();
         let k = image_per_unit(zoom) * ratio;
-        let (mut cam, mut vel) = (0.0f32, 0.0f32);
+        let (mut cam, mut vel, mut want) = (0.0f32, 0.0f32, 0.0f32);
         let mut pending: Vec<(u64, f32)> = Vec::new();
         let mut cam_at: Vec<f32> = Vec::new();
         let mut follow: Option<Follow> = None;
         let mut sim = Sim { commands: Vec::new(), errors: Vec::new() };
         for t in 0..secs * 1000 {
             while pending.first().is_some_and(|(at, _)| *at <= t) {
-                vel = pending.remove(0).1;
+                want = pending.remove(0).1;
+            }
+            if vel * want < 0.0 || want.abs() <= vel.abs() {
+                vel = if vel * want < 0.0 { 0.0 } else { want };
+            }
+            if want.abs() > vel.abs() {
+                vel += (want - vel).signum() * (accel / 1000.0).min((want - vel).abs());
             }
             cam += vel / 1000.0;
             cam_at.push(cam);
-            sim.errors.push(k * (target(t as f32 / 1000.0) - cam));
-            if t % 33 != 0 || t < 400 {
+            sim.errors.push(0.5 + k * (target(t as f32 / 1000.0) - cam) - gx);
+            if t % 33 != 0 || t < lag {
                 continue;
             }
-            let seen = t - 400;
+            let seen = t - lag;
             let x = 0.5 + k * (target(seen as f32 / 1000.0) - cam_at[seen as usize]) + jitter();
             let objs = if (0.05..=0.95).contains(&x) { vec![person(1, x, 0.5)] } else { vec![] };
             let now = t0 + Duration::from_millis(t);
             let f = follow.get_or_insert_with(|| {
                 let mut f = Follow::start(&objs, 1, None, now).expect("empieza en pantalla");
                 f.set_zoom(zoom);
+                f.set_guide(guide);
                 f
             });
             for c in f.on_frame(&objs, now).commands {
@@ -1359,6 +1722,9 @@ mod tests {
     }
 
     const ZOOMS: [u16; 5] = [0x0000, 0x1072, 0x2000, 0x3000, 0x4000];
+    /// Cerca del centro del cuadro guía: donde para al moverse, más lo que
+    /// tolera antes de acercarla otra vez, más el temblor de la caja.
+    const NEAR_CENTER: f32 = STOP_X + RETURN_SLACK + 0.02;
 
     #[test]
     fn centra_sin_ir_y_venir_con_cualquier_zoom() {
@@ -1367,7 +1733,21 @@ mod tests {
             let sim = simulate(zoom, 1.0, 8, |_| 0.3 / k);
             let what = format!("zoom {zoom:#06x}");
             assert_eq!(sim.reversals(), 0, "{what}: {:?}", sim.commands);
-            assert!(sim.final_error() < DEAD_X, "{what}: quedó a {}", sim.final_error());
+            assert!(sim.final_error() < NEAR_CENTER, "{what}: quedó a {}", sim.final_error());
+            sim.assert_rate_ok(&what);
+        }
+    }
+
+    #[test]
+    fn la_lleva_al_centro_de_un_cuadro_guia_a_un_lado() {
+        // Cuadro a la derecha (centro en 0.7) y la persona quieta en 0.3.
+        let guia = Guide { x: 0.55, y: 0.25, w: 0.3, h: 0.5 };
+        for zoom in ZOOMS {
+            let k = image_per_unit(zoom);
+            let sim = simulate_with(zoom, MEASURED, 8, guia, |_| -0.2 / k);
+            let what = format!("zoom {zoom:#06x}");
+            assert_eq!(sim.reversals(), 0, "{what}: {:?}", sim.commands);
+            assert!(sim.final_error() < NEAR_CENTER, "{what}: quedó a {}", sim.final_error());
             sim.assert_rate_ok(&what);
         }
     }
@@ -1377,7 +1757,8 @@ mod tests {
         // Otra cámara u otro lente pueden correr la imagen de 0.5 a 1.4 veces
         // lo medido: tiene que centrar y acompañar a quien camina sin ir y
         // venir. (Con 0.5 veces, a quien cruza medio cuadro por segundo ya no
-        // lo alcanza: eso pide calibrar esa cámara.)
+        // lo alcanza, y cuando se detiene tarda unos 7 s en volver a
+        // centrarla, de a poco: eso pide calibrar esa cámara.)
         for ratio in [0.5, 0.7, 1.0, 1.4] {
             for zoom in ZOOMS {
                 let k = image_per_unit(zoom) * ratio;
@@ -1386,11 +1767,57 @@ mod tests {
                 assert_eq!(quieta.reversals(), 0, "{what}: {:?}", quieta.commands);
                 assert!(quieta.final_error() < DEAD_X, "{what}: quedó a {}", quieta.final_error());
                 quieta.assert_rate_ok(&what);
-                let camina = simulate(zoom, ratio, 10, move |t| (t.clamp(1.0, 5.0) - 1.0) * 0.3 / k);
+                let camina = simulate(zoom, ratio, 12, move |t| (t.clamp(1.0, 5.0) - 1.0) * 0.3 / k);
                 assert!(camina.worst_error() < 0.45, "{what}: se alejó {}", camina.worst_error());
                 assert!(camina.reversals() <= 1, "{what}: {:?}", camina.commands);
                 assert!(camina.final_error() < DEAD_X, "{what}: quedó a {}", camina.final_error());
                 camina.assert_rate_ok(&what);
+            }
+        }
+    }
+
+    #[test]
+    fn aguanta_camaras_que_aceleran_distinto() {
+        // Otra cámara puede tomar velocidad en la mitad o el doble de tiempo
+        // que la medida: tiene que centrar sin ir y venir, y acompañar.
+        for accel in [1000.0, 4000.0] {
+            for zoom in ZOOMS {
+                let k = image_per_unit(zoom);
+                let what = format!("zoom {zoom:#06x} acelera {accel}");
+                let cam = Cam { accel, ..MEASURED };
+                let quieta = simulate_with(zoom, cam, 10, Guide::default(), |_| 0.3 / k);
+                assert_eq!(quieta.reversals(), 0, "{what}: {:?}", quieta.commands);
+                assert!(quieta.final_error() < NEAR_CENTER, "{what}: quedó a {}", quieta.final_error());
+                quieta.assert_rate_ok(&what);
+                let walk = move |t: f32| (t.clamp(1.0, 5.0) - 1.0) * 0.3 / k;
+                let camina = simulate_with(zoom, cam, 10, Guide::default(), walk);
+                assert!(camina.worst_error() < 0.3, "{what}: se alejó {}", camina.worst_error());
+                assert!(camina.reversals() <= 1, "{what}: {:?}", camina.commands);
+                assert!(camina.final_error() < DEAD_X, "{what}: quedó a {}", camina.final_error());
+                camina.assert_rate_ok(&what);
+            }
+        }
+    }
+
+    #[test]
+    fn aguanta_video_mas_lento() {
+        // En otra computadora el detector puede ir más lento y el cuadro
+        // llegar 0.6 s tarde en vez de 0.4. (Si llega antes de lo calculado,
+        // con todo el zoom y alguien caminando, va y viene: ya pasaba antes
+        // de contar la rampa.)
+        for lag in [500, 600] {
+            for zoom in ZOOMS {
+                let k = image_per_unit(zoom);
+                let what = format!("zoom {zoom:#06x} atraso {lag} ms");
+                let cam = Cam { lag, ..MEASURED };
+                let quieta = simulate_with(zoom, cam, 10, Guide::default(), |_| 0.3 / k);
+                assert_eq!(quieta.reversals(), 0, "{what}: {:?}", quieta.commands);
+                assert!(quieta.final_error() < NEAR_CENTER, "{what}: quedó a {}", quieta.final_error());
+                let walk = move |t: f32| (t.clamp(1.0, 5.0) - 1.0) * 0.3 / k;
+                let camina = simulate_with(zoom, cam, 12, Guide::default(), walk);
+                assert!(camina.worst_error() < 0.45, "{what}: se alejó {}", camina.worst_error());
+                assert!(camina.reversals() <= 1, "{what}: {:?}", camina.commands);
+                assert!(camina.final_error() < DEAD_X, "{what}: quedó a {}", camina.final_error());
             }
         }
     }

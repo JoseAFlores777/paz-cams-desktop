@@ -112,6 +112,7 @@ pub fn run() {
             commands::stop_tracker,
             commands::is_tracker_running,
             commands::follow_target,
+            commands::set_follow_guide,
             commands::release_target,
             commands::get_follow_state,
             commands::reload_streams,

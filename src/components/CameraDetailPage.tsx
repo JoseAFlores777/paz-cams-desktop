@@ -2,7 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { api } from "../lib/api";
 import { labelEs } from "../lib/labels";
-import type { Camera, CameraPreset, PtzDirection, TrackObject, TrackerMessage } from "../types";
+import type {
+  Camera,
+  CameraPreset,
+  FollowGuide,
+  PtzDirection,
+  TrackObject,
+  TrackerMessage,
+} from "../types";
+import { DEFAULT_GUIDE, GuideBox, clampGuide } from "./GuideBox";
 import { PtzJoystick } from "./PtzJoystick";
 import { useFollowState, useTrackerEvents, useTracks } from "../hooks/useTrackerEvents";
 import { WebRtcPlayer } from "./WebRtcPlayer";
@@ -31,6 +39,35 @@ function useLostPreset(cameraId: string | undefined) {
   return [value, save] as const;
 }
 
+/** Cuadro guía del seguimiento, por cámara en este equipo (como el preset
+ *  de respaldo). `setLive` cambia lo que se ve mientras se arrastra; `save`
+ *  lo guarda. */
+function useFollowGuide(cameraId: string | undefined) {
+  const key = cameraId ? `paz-cams:follow-guide:${cameraId}` : null;
+  const [value, setValue] = useState<FollowGuide>(DEFAULT_GUIDE);
+  useEffect(() => {
+    let saved: FollowGuide = DEFAULT_GUIDE;
+    try {
+      const raw = key ? localStorage.getItem(key) : null;
+      if (raw) saved = clampGuide(JSON.parse(raw));
+    } catch {
+      // Guardado roto: el de fábrica.
+    }
+    setValue(saved);
+  }, [key]);
+  const save = (g: FollowGuide) => {
+    setValue(g);
+    if (key) localStorage.setItem(key, JSON.stringify(g));
+  };
+  return [value, save, setValue] as const;
+}
+
+/** El punto que la cámara mantiene en el cuadro guía: el pecho de una
+ *  persona, el centro de un objeto (como `aim_point` en `autotrack.rs`). */
+function aimPoint(o: TrackObject) {
+  return { x: o.x + o.w / 2, y: o.y + o.h * (o.label === "person" ? 0.3 : 0.5) };
+}
+
 function boxTag(o: TrackObject) {
   return o.label === "person" ? `#${o.id}` : `${labelEs[o.label] ?? o.label} #${o.id}`;
 }
@@ -47,6 +84,7 @@ export function CameraDetailPage() {
   const [device, setDevice] = useState<string | null>(null);
   const [followError, setFollowError] = useState<string | null>(null);
   const [lostPreset, setLostPreset] = useLostPreset(id);
+  const [guide, saveGuide, setGuideLive] = useFollowGuide(id);
   const [showPresetModal, setShowPresetModal] = useState(false);
   const [newPresetNum, setNewPresetNum] = useState(1);
   const [newPresetName, setNewPresetName] = useState("");
@@ -139,11 +177,17 @@ export function CameraDetailPage() {
     if (!camera) return;
     setFollowError(null);
     try {
-      await api.followTarget(camera.id, trackId, fallbackPreset);
+      await api.followTarget(camera.id, trackId, fallbackPreset, guide);
     } catch (e) {
       setFollowError(String(e));
     }
   };
+
+  const commitGuide = (g: FollowGuide) => {
+    saveGuide(g);
+    if (camera) api.setFollowGuide(camera.id, g).catch(console.error);
+  };
+  const followed = following ? objects.find((o) => o.id === follow?.target_id) : undefined;
 
   const releaseFollow = useCallback(() => {
     if (camera) api.releaseTarget(camera.id).catch(console.error);
@@ -212,6 +256,14 @@ export function CameraDetailPage() {
               </button>
             );
           })}
+          {following && (
+            <GuideBox
+              guide={guide}
+              onChange={setGuideLive}
+              onCommit={commitGuide}
+              aim={followed ? aimPoint(followed) : null}
+            />
+          )}
           <span className="badge badge--live">EN VIVO</span>
         </div>
 
@@ -248,6 +300,18 @@ export function CameraDetailPage() {
                   Soltar
                 </button>
               </div>
+            )}
+            {following && (
+              <p className="small follow-hint">
+                Mientras el punto amarillo esté dentro del cuadro guía, la cámara no se mueve.
+                Muévelo desde su etiqueta y cambia su tamaño desde las esquinas.{" "}
+                <button
+                  className="link-btn"
+                  onClick={() => commitGuide(DEFAULT_GUIDE)}
+                >
+                  Volver al de fábrica
+                </button>
+              </p>
             )}
             {!following && trackerReady && camera.ptz_enabled && (
               <p className="small follow-hint">

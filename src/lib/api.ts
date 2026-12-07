@@ -4,6 +4,7 @@ import type {
   CameraPreset,
   DetectionEvent,
   DiscoveredCamera,
+  FollowGuide,
   FollowState,
   PtzDirection,
 } from "../types";
@@ -62,12 +63,20 @@ export const api = {
     invoke<boolean>("is_tracker_running", { cameraId: camera_id }),
 
   // Seguir con un clic
-  followTarget: (camera_id: string, track_id: number, lost_preset: number | null) =>
+  followTarget: (
+    camera_id: string,
+    track_id: number,
+    lost_preset: number | null,
+    guide: FollowGuide,
+  ) =>
     invoke<void>("follow_target", {
       cameraId: camera_id,
       trackId: track_id,
       lostPreset: lost_preset,
+      guide,
     }),
+  setFollowGuide: (camera_id: string, guide: FollowGuide) =>
+    invoke<void>("set_follow_guide", { cameraId: camera_id, guide }),
   releaseTarget: (camera_id: string) =>
     invoke<void>("release_target", { cameraId: camera_id }),
   getFollowState: (camera_id: string) =>

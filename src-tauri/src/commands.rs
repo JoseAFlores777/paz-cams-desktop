@@ -2,7 +2,7 @@
 //! Desde React: `import { invoke } from '@tauri-apps/api/core'`
 //! `await invoke('list_cameras')`
 
-use crate::autotrack::{AutoTracker, FollowState};
+use crate::autotrack::{AutoTracker, FollowState, Guide};
 use crate::db::{Camera, CameraPreset, DetectionEvent};
 use crate::discovery::{self, DiscoveredCamera};
 use crate::tracker::TrackerManager;
@@ -250,6 +250,8 @@ pub fn is_tracker_running(camera_id: String, tracker: State<TrackerManager>) -> 
 
 /// Empieza a seguir a la persona `track_id` (el número que muestra su caja).
 /// Si se pierde de vista, la cámara va a `lost_preset`, si se indica.
+/// Mientras su pecho esté dentro de `guide` (el cuadro guía; sin él, el de
+/// fábrica), la cámara no se mueve.
 /// El zoom manual no interrumpe el seguimiento; el joystick, home y los
 /// presets sí.
 #[tauri::command]
@@ -257,11 +259,26 @@ pub async fn follow_target(
     camera_id: String,
     track_id: u32,
     lost_preset: Option<u8>,
+    guide: Option<Guide>,
     state: State<'_, AppState>,
     auto: State<'_, AutoTracker>,
 ) -> Result<(), String> {
     let cam = find_camera(&state, &camera_id)?;
-    auto.follow(&cam, track_id, lost_preset).await
+    auto.follow(&cam, track_id, lost_preset, guide.unwrap_or_default()).await
+}
+
+/// El operador movió o cambió de tamaño el cuadro guía: vale desde ya para
+/// el seguimiento en curso.
+#[tauri::command]
+pub async fn set_follow_guide(
+    camera_id: String,
+    guide: Guide,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<(), String> {
+    let cam = find_camera(&state, &camera_id)?;
+    auto.set_guide(&cam.slug, guide).await;
+    Ok(())
 }
 
 #[tauri::command]
