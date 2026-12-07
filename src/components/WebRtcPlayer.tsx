@@ -7,6 +7,11 @@ interface Props {
   className?: string;
 }
 
+/** Si en este tiempo no llega el video, se corta y se vuelve a intentar: la
+ *  conexión puede quedarse "buscando" para siempre sin fallar (go2rtc
+ *  trabado, red que se cayó a medias). */
+const CONNECT_TIMEOUT_MS = 12000;
+
 /**
  * Reproductor WebRTC contra el go2rtc local, negociado por WHEP.
  *
@@ -16,6 +21,9 @@ interface Props {
  *      go2rtc no manda cabeceras CORS y el WebView bloquearía la petición.
  *   3. Rust devuelve el answer SDP de go2rtc.
  *   4. Conexión establecida → frames vía UDP, latencia 80-150ms en LAN.
+ *
+ * Sin sonido por omisión: el sonido de la cámara en la cabina no sirve y
+ * puede acoplarse con los micrófonos.
  */
 export function WebRtcPlayer({ slug, muted = true, className }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -25,7 +33,9 @@ export function WebRtcPlayer({ slug, muted = true, className }: Props) {
 
   useEffect(() => {
     let cancelled = false;
+    let failed = false;
     let retryTimeout: ReturnType<typeof setTimeout> | undefined;
+    let connectTimeout: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = () => {
       pcRef.current?.close();
@@ -35,11 +45,24 @@ export function WebRtcPlayer({ slug, muted = true, className }: Props) {
         v.srcObject = null;
       }
       if (retryTimeout) clearTimeout(retryTimeout);
+      if (connectTimeout) clearTimeout(connectTimeout);
+    };
+
+    // Una sola vez por intento: muestra el aviso y programa el siguiente.
+    const fail = () => {
+      if (cancelled || failed) return;
+      failed = true;
+      if (connectTimeout) clearTimeout(connectTimeout);
+      setStatus("error");
+      const delay = Math.min(2000 * Math.pow(1.5, retryCount), 30000);
+      retryTimeout = setTimeout(() => setRetryCount((c) => c + 1), delay);
     };
 
     const connect = async () => {
       try {
-        setStatus("connecting");
+        // En los reintentos el aviso de "no llega" se queda hasta que llegue.
+        if (retryCount === 0) setStatus("connecting");
+        connectTimeout = setTimeout(fail, CONNECT_TIMEOUT_MS);
 
         const pc = new RTCPeerConnection({
           // Sin STUN: estamos en LAN, no necesitamos NAT traversal.
@@ -63,15 +86,10 @@ export function WebRtcPlayer({ slug, muted = true, className }: Props) {
         pc.oniceconnectionstatechange = () => {
           const state = pc.iceConnectionState;
           if (state === "connected" || state === "completed") {
-            setStatus("live");
+            if (connectTimeout) clearTimeout(connectTimeout);
+            if (!cancelled && !failed) setStatus("live");
           } else if (state === "failed" || state === "disconnected" || state === "closed") {
-            if (!cancelled) {
-              setStatus("error");
-              const delay = Math.min(2000 * Math.pow(1.5, retryCount), 30000);
-              retryTimeout = setTimeout(() => {
-                setRetryCount((c) => c + 1);
-              }, delay);
-            }
+            fail();
           }
         };
 
@@ -103,13 +121,7 @@ export function WebRtcPlayer({ slug, muted = true, className }: Props) {
         await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
       } catch (err) {
         console.error(`[WebRTC ${slug}]`, err);
-        if (!cancelled) {
-          setStatus("error");
-          const delay = Math.min(2000 * Math.pow(1.5, retryCount), 30000);
-          retryTimeout = setTimeout(() => {
-            setRetryCount((c) => c + 1);
-          }, delay);
-        }
+        fail();
       }
     };
 
@@ -127,13 +139,13 @@ export function WebRtcPlayer({ slug, muted = true, className }: Props) {
       {status === "connecting" && (
         <div className="webrtc-overlay">
           <div className="spinner" />
-          <span>Conectando...</span>
+          <span>Conectando…</span>
         </div>
       )}
       {status === "error" && (
         <div className="webrtc-overlay webrtc-overlay--error">
-          <span>⚠ Sin señal</span>
-          <small>Reintentando...</small>
+          <span>No llega el video de esta cámara</span>
+          <small>Revisa que esté encendida y conectada. Se vuelve a intentar sola.</small>
         </div>
       )}
     </div>

@@ -1,4 +1,4 @@
-//! Paz Ópticas — Camera Management Desktop App
+//! Paz Cams — Camera Management Desktop App
 //! Tauri 2 + React frontend + Rust backend + Python sidecar (YOLOv8)
 
 mod autotrack;
@@ -40,6 +40,18 @@ pub fn run() {
             std::fs::create_dir_all(&app_data).ok();
             let db_path = app_data.join("paz-cams.db");
             log::info!("DB path: {:?}", db_path);
+
+            // En pantallas chicas (una laptop de 1366×768, o una de 1080p con
+            // la escala al 150%) la ventana de 1280×800 no cabe: se abre
+            // maximizada.
+            if let Some(win) = app.get_webview_window("main") {
+                if let Ok(Some(monitor)) = win.current_monitor() {
+                    let size = monitor.size().to_logical::<f64>(monitor.scale_factor());
+                    if size.width < 1360.0 || size.height < 860.0 {
+                        let _ = win.maximize();
+                    }
+                }
+            }
 
             let db = Db::open(db_path).expect("No se pudo abrir SQLite");
             app.manage(AppState { db: db.clone() });
@@ -113,6 +125,7 @@ pub fn run() {
             commands::is_tracker_running,
             commands::follow_target,
             commands::set_follow_guide,
+            commands::set_follow_lost_preset,
             commands::release_target,
             commands::get_follow_state,
             commands::reload_streams,

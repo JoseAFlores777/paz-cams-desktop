@@ -77,6 +77,8 @@ export const api = {
     }),
   setFollowGuide: (camera_id: string, guide: FollowGuide) =>
     invoke<void>("set_follow_guide", { cameraId: camera_id, guide }),
+  setFollowLostPreset: (camera_id: string, lost_preset: number | null) =>
+    invoke<void>("set_follow_lost_preset", { cameraId: camera_id, lostPreset: lost_preset }),
   releaseTarget: (camera_id: string) =>
     invoke<void>("release_target", { cameraId: camera_id }),
   getFollowState: (camera_id: string) =>

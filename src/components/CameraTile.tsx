@@ -1,47 +1,32 @@
-import { useNavigate } from "react-router-dom";
+import { Link } from "react-router-dom";
 import type { Camera } from "../types";
-import { useCameraTrackerState } from "../hooks/useTrackerEvents";
-import { labelEs } from "../lib/labels";
+import { useFollowState } from "../hooks/useTrackerEvents";
 import { WebRtcPlayer } from "./WebRtcPlayer";
 
 interface Props {
   camera: Camera;
 }
 
+/** Una cámara en la grilla. Marca si está siguiendo a alguien: se mueve
+ *  sola aunque nadie tenga abierta su página. */
 export function CameraTile({ camera }: Props) {
-  const navigate = useNavigate();
-  const detection = useCameraTrackerState(camera.slug);
+  const follow = useFollowState(camera.id, camera.slug);
+  const state = follow?.state ?? "idle";
 
   return (
-    <div
-      className={`tile ${detection ? "tile--alert" : ""}`}
-      onClick={() => navigate(`/cameras/${camera.id}`)}
+    <Link
+      to={`/cameras/${camera.id}`}
+      className={`tile${state !== "idle" ? " tile--following" : ""}`}
+      aria-label={`Abrir ${camera.name}`}
     >
       <div className="tile__video">
         <WebRtcPlayer slug={camera.slug} />
-
-        {/* Overlay bbox sobre el video cuando hay detección */}
-        {detection && (
-          <div className="tile__bbox">
-            <div
-              className="tile__bbox-rect"
-              style={{
-                left: `${detection.bbox[0] * 100}%`,
-                top: `${detection.bbox[1] * 100}%`,
-                width: `${detection.bbox[2] * 100}%`,
-                height: `${detection.bbox[3] * 100}%`,
-              }}
-            />
-          </div>
-        )}
       </div>
-      {detection && (
-        <span className="tile__badge">
-          ● {labelEs[detection.label] ?? detection.label.toUpperCase()}{" "}
-          {Math.round(detection.score * 100)}%
-        </span>
+      {state === "following" && <span className="tile__badge">Siguiendo</span>}
+      {state === "searching" && (
+        <span className="tile__badge tile__badge--searching">Buscando…</span>
       )}
       <span className="tile__label">{camera.name}</span>
-    </div>
+    </Link>
   );
 }

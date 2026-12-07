@@ -1,4 +1,4 @@
-# Paz Ópticas — Camera Management Desktop App
+# Paz Cams — Camera Management Desktop App
 
 App de escritorio nativa (Windows/Mac/Linux) para gestión de cámaras PTZOptics con detección de personas/objetos por IA, "seguir a una persona" con un clic y video en vivo de baja latencia (<200 ms en LAN).
 
@@ -223,26 +223,33 @@ Al instalar y usar la app en Windows:
 
 ## Primer uso
 
-1. Abrir la app → ir a **Configuración**.
-2. Click en **+ Nueva cámara**, llenar:
-   - **Slug**: identificador único, sin espacios. Ej: `optica_entrada`
-   - **IP**: 192.168.1.100 (la IP que asignaste a la PTZOptics en su web)
-   - **Puerto RTSP**: 554 (default PTZOptics)
-   - **Path RTSP**: `/1` (stream principal H.264) o `/2` (stream secundario más liviano)
-   - **Puerto VISCA**: 1259 (UDP, default PTZOptics)
-   - **PTZ habilitado**: ✓
-3. Guardar → la app reconfigura go2rtc en caliente y el video aparece en **En vivo**.
-4. Click en una cámara → ahí tienes joystick, zoom, presets y **Seguir a una persona**.
+1. Abrir la app → ir a **Cámaras**.
+2. **Buscar en la red** encuentra las PTZOptics de la red (ONVIF) y las agrega con el usuario y la contraseña de fábrica. Si no aparece alguna, **Agregar cámara** y llenar:
+   - **Nombre** (ej.: Púlpito) y, si quieres, **Ubicación**
+   - **Dirección IP**: la que tiene la PTZOptics (ej.: 192.168.0.19)
+   - **Se puede mover desde la app**: marcado para las PTZ
+   - **Avanzado** casi nunca se toca: puerto del video 554, puerto de control 1259 (VISCA por UDP), ruta del video `/1` (principal) o `/2` (más liviano), y el usuario y la contraseña de la cámara.
+
+   El identificador interno sale del nombre y no cambia después (lo usan el historial y el video).
+3. Guardar → la app reconfigura go2rtc en caliente y el video aparece en **En vivo**. Eliminar una cámara la quita de En vivo; su historial se conserva.
+4. Click en una cámara → el video arriba, abajo el joystick, el zoom, **Inicio** y las **posiciones guardadas** (presets), y a la derecha **Seguir a una persona**.
+
+### En la página de una cámara
+
+- **Posiciones guardadas**: «Guardar posición» guarda adónde apunta la cámara, con su zoom, como una posición nueva o reemplazando una que ya existe.
+- **Atajos de teclado** (también en el botón **?**): flechas para mover (con Shift, despacio; dos flechas a la vez, en diagonal), **+** y **−** para el zoom, **1** a **9** para ir a las primeras nueve posiciones, **H** para ir a inicio y **Esc** para dejar de seguir. No hacen nada mientras escribes en un campo o hay una ventana abierta.
+- El video va sin sonido: el de la cámara no sirve en la cabina y puede acoplarse con los micrófonos.
+- Si no llega el video, lo dice sobre el cuadro y vuelve a intentar solo.
 
 ## Seguir a una persona
 
-En la página de una cámara, tarjeta **Seguir a una persona**:
+En la página de una cámara, a la derecha, **Seguir a una persona**:
 
-1. **▶ Iniciar detector**. Cuando dice "● Detector activo (GPU de Apple)", cada persona en el video tiene una caja con su número (#3).
-2. **Toca la caja** de quien quieres seguir. Se pone amarilla ("Siguiendo #3") y la cámara gira para mantenerla en cuadro.
-3. Mientras sigue, aparece el **cuadro guía** (línea punteada) y un punto amarillo en el pecho de la persona. Mientras el punto esté dentro del cuadro, la cámara no se mueve; si sale, la cámara la vuelve a llevar al centro del cuadro (y si camina seguido, la acompaña a su paso). Muévelo desde su etiqueta y cambia su tamaño desde las esquinas: por ejemplo, ponlo a un lado para dejar aire. Se guarda por cámara; «Volver al de fábrica» lo deja como al principio.
+1. **Detectar personas**. Cuando dice "● Detector listo", cada persona en el video tiene una caja.
+2. **Toca la caja** de quien quieres seguir. Se pone amarilla ("Siguiendo"), las demás se atenúan, arriba del video aparece «● Siguiendo · Esc para soltar» y la cámara gira para mantenerla en cuadro.
+3. Con el detector prendido se ve el **cuadro guía** (línea punteada) con su centro marcado (un círculo con una cruz); tenue mientras no sigues a nadie. Al seguir, un punto amarillo marca el pecho de la persona. Al empezar, la cámara pone el pecho justo en el centro: el punto amarillo queda dentro del círculo, que se pone verde. Después, mientras el punto esté dentro del cuadro, la cámara no se mueve; si sale, la vuelve a llevar al centro (y si camina seguido, la acompaña a su paso). Con el mouse sobre el video aparecen su etiqueta (para moverlo) y sus esquinas (para cambiar el tamaño): por ejemplo, ponlo a un lado para dejar aire; al soltarlo, la cámara lleva a la persona al centro nuevo. Se guarda por cámara; «Restablecer cuadro» lo deja como al principio.
 4. Para dejar de seguir: **Soltar** o la tecla **Esc**. Tocar el joystick, **Ir a inicio** o un preset también devuelven el control manual al instante. El **zoom no**: puedes acercar o alejar mientras sigue.
-5. Si alguien se cruza y la persona desaparece, la cámara espera unos segundos a que reaparezca cerca (aunque el detector le dé otro número). Si no vuelve, hace lo que diga **Si se pierde de vista**: quedarse quieta o ir a un preset (por ejemplo un plano general). Se guarda por cámara.
+5. Si alguien se cruza y la persona desaparece, la cámara espera unos segundos a que reaparezca cerca o más adelante en su camino (aunque el detector le dé otro número). El detector también anota los colores de la ropa de cada persona: así la app no se pasa a alguien vestido distinto que aparezca donde estaba, y si al cruzarse el detector les intercambia los números, se da cuenta y sigue a la persona correcta. Con dos personas vestidas parecido (dos trajes oscuros), la ropa no ayuda y puede quedarse con la otra. Si no vuelve, hace lo que diga **Si se pierde de vista**: quedarse quieta o ir a una posición guardada (por ejemplo un plano general). Se guarda por cámara y se puede cambiar a mitad de un seguimiento. Por qué dejó de seguir se ve unos segundos sobre el video y queda en el panel.
 
 Necesita PTZ habilitado y el seguimiento automático propio de la cámara apagado (si está encendido, la cámara no obedece; ver Troubleshooting). Con mucho zoom la cámara gira más despacio, y si la persona camina la acompaña a su paso. El primer arranque del detector después de instalar o compilar tarda bastante más (30 s o más) porque macOS revisa sus bibliotecas; los siguientes, ~4 s.
 
@@ -271,7 +278,7 @@ El detector lee siempre el Stream 2 (`/2`), aunque la cámara use `/1` para el v
 
 **Bytes VISCA validados contra spec PTZOptics**: en `src-tauri/src/visca.rs` hay tests unitarios que verifican que cada comando coincida byte por byte con el VISCA over IP Command List oficial de PTZOptics.
 
-**Seguir a una persona** (`autotrack.rs`): apunta al tercio superior del cuerpo (el pecho). No se mueve mientras ese punto esté dentro del cuadro guía (el de fábrica: ±12% del ancho y ±25% del alto alrededor del centro) y, ya en movimiento, sigue hasta dejarlo cerca del centro del cuadro o mientras la persona siga caminando hacia ese lado. Si se quedó corta, quieta la sigue acercando al centro, despacio y siempre hacia el mismo lado. Lo demás sale de tres cosas medidas en la PTZOptics de prueba: el video llega al detector ~0.4 s tarde, una misma velocidad VISCA corre la imagen unas seis veces más con el zoom a tres cuartos que abierto, y la cámara tarda casi medio segundo en tomar velocidad (una orden corta y rápida apenas la mueve). Con la versión anterior, que no lo tenía en cuenta, la cámara se pasaba, volvía y perdía a la persona en cuanto había zoom. Ahora la app le pregunta el zoom a la cámara cada medio segundo y decide la velocidad en anchos de cuadro por segundo: la de la persona más una corrección según la distancia al centro (máximo 18 de 24 en pan; más rápido la cámara casi no gira). Descuenta lo que la cámara ya giró desde que se tomó el cuadro (contando lo que tarda en acelerar), nunca da la vuelta sin parar antes, y después de parar espera 0.6 s a que el video la muestre quieta. Calcula como si la imagen corriera un 40% más de lo medido: en simulación, con cámaras que la corran entre 0.5 y 1.4 veces lo medido, centra sin ir y venir y acompaña a quien camina (a quien camina rápido, desde 0.7 veces), y lo mismo con cámaras que aceleran en la mitad o el doble de tiempo. Manda como mucho una orden cada 120 ms y repite la vigente cada segundo. Si la persona deja de verse frena a los 300 ms, la busca 4 s (otra persona del mismo tipo y tamaño parecido, a menos de un cuarto de cuadro de donde estaba) y después aplica el plan B. Los tests de `autotrack.rs` cubren cada caso sin cámara, incluida una cámara simulada con lo medido.
+**Seguir a una persona** (`autotrack.rs`): apunta al tercio superior del cuerpo (el pecho). No se mueve mientras ese punto esté dentro del cuadro guía (el de fábrica: ±12% del ancho y ±25% del alto alrededor del centro) y, ya en movimiento, sigue hasta dejarlo cerca del centro del cuadro o mientras la persona siga caminando hacia ese lado. Al parar casi nunca queda exacta (se queda corta por el margen de calibración, o se pasa si quien caminaba se detuvo de golpe): con la cámara ya quieta mira el promedio de varios cuadros y, si el pecho quedó a más de un 2% del centro (4% en vertical), la acerca despacio hacia el lado que haga falta, hasta cuatro veces. Lo mismo al empezar a seguir y al cambiar el cuadro guía, aunque el pecho ya esté dentro del cuadro. En simulación queda a 1-2% del centro con cualquier zoom. Lo demás sale de tres cosas medidas en la PTZOptics de prueba: el video llega al detector ~0.4 s tarde, una misma velocidad VISCA corre la imagen unas seis veces más con el zoom a tres cuartos que abierto, y la cámara tarda casi medio segundo en tomar velocidad (una orden corta y rápida apenas la mueve). Con la versión anterior, que no lo tenía en cuenta, la cámara se pasaba, volvía y perdía a la persona en cuanto había zoom. Ahora la app le pregunta el zoom a la cámara cada medio segundo y decide la velocidad en anchos de cuadro por segundo: la de la persona más una corrección según la distancia al centro (máximo 18 de 24 en pan; más rápido la cámara casi no gira). Descuenta lo que la cámara ya giró desde que se tomó el cuadro (contando lo que tarda en acelerar), nunca da la vuelta sin parar antes, y después de parar espera 0.6 s a que el video la muestre quieta. Calcula como si la imagen corriera un 40% más de lo medido: en simulación, con cámaras que la corran entre 0.5 y 1.4 veces lo medido, centra sin ir y venir y acompaña a quien camina (a quien camina rápido, desde 0.7 veces), y lo mismo con cámaras que aceleran en la mitad o el doble de tiempo. Manda como mucho una orden cada 120 ms y repite la vigente cada segundo. Si la persona deja de verse frena a los 300 ms, la busca 4 s (otra persona del mismo tipo y tamaño parecido, a menos de un cuarto de cuadro de donde estaba o de hacia donde caminaba) y después aplica el plan B. El detector le pasa a BoT-SORT también las detecciones dudosas (desde 0.1 de confianza), así no suelta a alguien que se ve borroso mientras la cámara gira, de lado o medio tapado: con el corte en 0.4 de antes, en una prueba con la cámara quieta, un tercio de las veces que se veía a alguien ya conocido se descartaba. Una caja nueva aparece solo después de verse una vez con 0.4 o más, para que lo dudoso no salga como persona. El tracker del detector (BoT-SORT) solo mira posiciones, así que dos personas que se cruzan a veces salen con los números intercambiados: por eso el detector anota en cada caja los colores del torso, y la app aprende los de la persona seguida en los cuadros en que no se tapa con nadie. Si su número deja de verse como ella y otro sí (unos 0.2 s seguidos), se pasa a ese otro; y no acepta por cercanía a alguien de ropa claramente distinta. Los tests de `autotrack.rs` cubren cada caso sin cámara, incluida una cámara simulada con lo medido.
 
 **Persistencia**: SQLite en `<app data dir>/paz-cams.db`. La DB se crea automáticamente al primer arranque. Puedes inspeccionarla con cualquier cliente SQLite.
 
@@ -290,7 +297,7 @@ El detector lee siempre el Stream 2 (`/2`), aunque la cámara use `/1` para el v
 - Prueba un comando manual: `echo -ne '\x81\x01\x06\x04\xff' | nc -u -w1 192.168.1.100 1259` debe llevar la cámara a home.
 
 **El detector no inicia**:
-- El error aparece en la tarjeta "Seguir a una persona" de la cámara.
+- El aviso aparece en el panel "Seguir a una persona" de la cámara, en palabras para el operador; «Ver detalle» muestra el mensaje técnico. Los que se arreglan solos (se cortó la imagen, falló la tarjeta gráfica) van en ámbar.
 - Verifica que el detector y el modelo existen: `ls src-tauri/sidecar/tracker-dist/tracker src-tauri/sidecar/yolov8n.pt`. Si falta, la app dice "Falta el detector en …": corre `build.sh`.
 - El primer arranque después de instalar tarda 30 s o más (macOS revisa las bibliotecas). Si siempre tarda eso, revisa que el build sea el de carpeta (`tracker-dist/`), no el viejo de un solo archivo.
 - Mira los logs de la app: en dev, la consola muestra `[tracker:slug] ...` con stderr del Python.
@@ -309,7 +316,9 @@ El detector lee siempre el Stream 2 (`/2`), aunque la cámara use `/1` para el v
 - [x] Seguir según el zoom y el atraso del video, sin ir y venir (calibrado en la PTZOptics de prueba)
 - [ ] Calibrar cada cámara: cuánto corre la imagen con cada zoom (hoy se usa lo medido en la de prueba)
 - [ ] Encuadre inteligente: seguir a un grupo, tamaño de plano con zoom, zonas del escenario
-- [ ] Más robusto: reconocer a quien se sigue por su ropa, cámara fija de plano abierto para elegir, atajos de teclado
+- [x] Reconocer a quien se sigue por su ropa (cruces y números intercambiados)
+- [x] Atajos de teclado (mover, zoom, posiciones, inicio, soltar)
+- [ ] Más robusto: cámara fija de plano abierto para elegir
 - [x] SQLite local para persistencia
 - [x] CRUD de cámaras con reload en caliente de go2rtc
 - [ ] Grabación local de eventos (clips MP4)

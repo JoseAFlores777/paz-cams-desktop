@@ -16,6 +16,7 @@ export function PtzJoystick({ disabled, onMove, onRelease }: JoystickProps) {
   const [knob, setKnob] = useState({ x: 100, y: 100 });
   const activeRef = useRef(false);
   const lastDirRef = useRef<PtzDirection | null>(null);
+  const lastPanRef = useRef(0);
   const MAX_R = 60;
   const DEAD_ZONE = 0.25;
 
@@ -50,6 +51,7 @@ export function PtzJoystick({ disabled, onMove, onRelease }: JoystickProps) {
       if (clamped < MAX_R * DEAD_ZONE) {
         if (lastDirRef.current !== null) {
           lastDirRef.current = null;
+          lastPanRef.current = 0;
           onMove(null, 0, 0);
         }
         return;
@@ -60,8 +62,11 @@ export function PtzJoystick({ disabled, onMove, onRelease }: JoystickProps) {
       const panSpeed = Math.max(1, Math.round(magnitude * 24));
       const tiltSpeed = Math.max(1, Math.round(magnitude * 20));
 
-      if (direction !== lastDirRef.current) {
+      // También si empuja más o menos en la misma dirección: si no, la
+      // cámara se queda a la velocidad con que empezó.
+      if (direction !== lastDirRef.current || Math.abs(panSpeed - lastPanRef.current) >= 3) {
         lastDirRef.current = direction;
+        lastPanRef.current = panSpeed;
         onMove(direction, panSpeed, tiltSpeed);
       }
     },
@@ -86,6 +91,7 @@ export function PtzJoystick({ disabled, onMove, onRelease }: JoystickProps) {
     activeRef.current = false;
     setKnob({ x: 100, y: 100 });
     lastDirRef.current = null;
+    lastPanRef.current = 0;
     onRelease();
   };
 
@@ -94,6 +100,8 @@ export function PtzJoystick({ disabled, onMove, onRelease }: JoystickProps) {
       ref={svgRef}
       viewBox="0 0 200 200"
       className={`joystick ${disabled ? "disabled" : ""}`}
+      role="img"
+      aria-label="Joystick: arrastra para mover la cámara (o usa las flechas del teclado)"
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}

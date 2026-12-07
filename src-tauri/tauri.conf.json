@@ -12,11 +12,12 @@
   "app": {
     "windows": [
       {
-        "title": "Paz Ópticas — Cámaras",
-        "width": 1400,
-        "height": 900,
-        "minWidth": 1100,
-        "minHeight": 700,
+        "title": "Paz Cams",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 940,
+        "minHeight": 540,
+        "center": true,
         "resizable": true,
         "fullscreen": false,
         "decorations": true
@@ -66,7 +67,7 @@
     },
     "category": "Utility",
     "shortDescription": "Gestión de cámaras PTZOptics",
-    "longDescription": "Plataforma local de gestión de cámaras PTZOptics con detección de personas/objetos por IA y auto-tracking, para Paz Ópticas."
+    "longDescription": "Plataforma local de gestión de cámaras PTZOptics con detección de personas por IA y seguimiento automático."
   },
   "plugins": {}
 }

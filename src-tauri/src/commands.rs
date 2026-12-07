@@ -281,6 +281,20 @@ pub async fn set_follow_guide(
     Ok(())
 }
 
+/// El operador cambió adónde ir si se pierde de vista: vale desde ya para el
+/// seguimiento en curso.
+#[tauri::command]
+pub async fn set_follow_lost_preset(
+    camera_id: String,
+    lost_preset: Option<u8>,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<(), String> {
+    let cam = find_camera(&state, &camera_id)?;
+    auto.set_lost_preset(&cam.slug, lost_preset).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn release_target(
     camera_id: String,

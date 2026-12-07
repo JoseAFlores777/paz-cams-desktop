@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
+import { slugify, uniqueSlug } from "../lib/labels";
 import type { Camera, DiscoveredCamera } from "../types";
+import { Modal } from "./Modal";
 
 interface Props {
   existing: Camera[];
@@ -11,212 +13,230 @@ interface Props {
 interface Row {
   cam: DiscoveredCamera;
   selected: boolean;
-  slug: string;
-  alreadyImported: boolean;
+  alreadyAdded: boolean;
 }
 
-const slugify = (s: string) =>
-  s
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[̀-ͯ]/g, "")
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_|_$/g, "")
-    .slice(0, 32);
+/** Cómo se llama la cámara al agregarla (se puede cambiar después). */
+const nameFor = (cam: DiscoveredCamera) =>
+  cam.name?.trim() || cam.hardware?.trim() || `Cámara ${cam.ip.split(".").pop() ?? cam.ip}`;
 
-const defaultSlug = (cam: DiscoveredCamera) => {
-  const base = cam.hardware ?? cam.name ?? "cam";
-  const lastOctet = cam.ip.split(".").pop() ?? "x";
-  return slugify(`${base}_${lastOctet}`);
-};
+const plural = (n: number) => (n === 1 ? "1 cámara" : `${n} cámaras`);
 
 export function DiscoveryModal({ existing, onClose, onImported }: Props) {
   const [phase, setPhase] = useState<"scanning" | "results" | "importing">("scanning");
   const [error, setError] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string[]>([]);
   const [rows, setRows] = useState<Row[]>([]);
+  const [scan, setScan] = useState(0);
+  // Las cámaras ya agregadas se leen al buscar, no cada vez que cambian:
+  // agregar recarga la lista de afuera y no debe volver a buscar.
+  const existingRef = useRef(existing);
+  existingRef.current = existing;
 
   useEffect(() => {
     let cancelled = false;
+    setPhase("scanning");
+    setError(null);
+    setFailed([]);
     (async () => {
       try {
         const cams = await api.discoverCameras();
         if (cancelled) return;
-        const existingIps = new Set(existing.map((c) => c.ip_address));
+        const existingIps = new Set(existingRef.current.map((c) => c.ip_address));
         setRows(
           cams.map((cam) => ({
             cam,
-            slug: defaultSlug(cam),
-            alreadyImported: existingIps.has(cam.ip),
+            alreadyAdded: existingIps.has(cam.ip),
             selected: !existingIps.has(cam.ip),
           })),
         );
-        setPhase("results");
       } catch (e) {
-        if (!cancelled) {
-          setError(String(e));
-          setPhase("results");
-        }
+        if (!cancelled) setError(String(e));
       }
+      if (!cancelled) setPhase("results");
     })();
     return () => {
       cancelled = true;
     };
-  }, [existing]);
+  }, [scan]);
 
   const toggle = (i: number) =>
-    setRows((rs) =>
-      rs.map((r, idx) => (idx === i ? { ...r, selected: !r.selected } : r)),
-    );
+    setRows((rs) => rs.map((r, idx) => (idx === i ? { ...r, selected: !r.selected } : r)));
 
-  const updateSlug = (i: number, slug: string) =>
-    setRows((rs) => rs.map((r, idx) => (idx === i ? { ...r, slug } : r)));
+  const toAdd = rows.filter((r) => r.selected && !r.alreadyAdded);
 
   const importSelected = async () => {
-    const selected = rows.filter((r) => r.selected && !r.alreadyImported);
-    if (selected.length === 0) return;
+    if (toAdd.length === 0) return;
     setPhase("importing");
-
-    for (const row of selected) {
-      const { cam, slug } = row;
-      const camera: Camera = {
-        id: "",
-        slug,
-        name: cam.name ?? cam.hardware ?? `Cámara ${cam.ip}`,
-        location: cam.location ?? "",
-        ip_address: cam.ip,
-        rtsp_port: 554,
-        visca_port: 1259,
-        rtsp_path: "/1",
-        // PTZOptics default. Editable después.
-        rtsp_user: "admin",
-        rtsp_password: "admin",
-        ptz_enabled: true,
-        tracking_enabled: false,
-        active: true,
-        created_at: new Date().toISOString(),
-      };
-      try {
-        await api.createCamera(camera);
-      } catch (e) {
-        console.error(`No pude importar ${cam.ip}:`, e);
+    const taken = existingRef.current.map((c) => c.slug);
+    const notAdded: string[] = [];
+    for (const { cam } of toAdd) {
+      const name = nameFor(cam);
+      const base = slugify(name) || "camara";
+      let slug = uniqueSlug(base, taken);
+      let ok = false;
+      // Una cámara borrada conserva su identificador: si choca, el siguiente.
+      for (let attempt = 0; attempt < 20 && !ok; attempt++) {
+        try {
+          await api.createCamera({
+            id: "",
+            slug,
+            name,
+            location: cam.location ?? "",
+            ip_address: cam.ip,
+            rtsp_port: 554,
+            visca_port: 1259,
+            rtsp_path: "/1",
+            // Los de fábrica de PTZOptics. Se cambian editando la cámara.
+            rtsp_user: "admin",
+            rtsp_password: "admin",
+            ptz_enabled: true,
+            tracking_enabled: false,
+            active: true,
+            created_at: new Date().toISOString(),
+          });
+          ok = true;
+        } catch (e) {
+          console.error(`No se pudo agregar ${cam.ip}:`, e);
+          if (!/UNIQUE/i.test(String(e))) break;
+        }
+        taken.push(slug);
+        slug = uniqueSlug(base, taken);
       }
+      if (!ok) notAdded.push(cam.ip);
     }
 
-    await api.reloadStreams();
+    await api.reloadStreams().catch(console.error);
     onImported();
-    onClose();
+    if (notAdded.length === 0) {
+      onClose();
+    } else {
+      // Se quedan marcadas solo las que fallaron, para volver a intentar.
+      const failedIps = new Set(notAdded);
+      setRows((rs) =>
+        rs.map((r) =>
+          failedIps.has(r.cam.ip) ? r : { ...r, alreadyAdded: r.alreadyAdded || r.selected, selected: false },
+        ),
+      );
+      setFailed(notAdded);
+      setPhase("results");
+    }
   };
 
-  const selectedCount = rows.filter((r) => r.selected && !r.alreadyImported).length;
+  const retry = useCallback(() => setScan((n) => n + 1), []);
+  const busy = phase !== "results";
 
   return (
-    <div className="modal-bg" onClick={onClose}>
-      <div className="modal modal--wide" onClick={(e) => e.stopPropagation()}>
-        <h3>Buscar cámaras en la red</h3>
+    <Modal
+      wide
+      title="Buscar cámaras en la red"
+      onClose={() => !busy && onClose()}
+      actions={
+        <>
+          {phase === "results" && (
+            <button className="btn btn--ghost" style={{ marginRight: "auto" }} onClick={retry}>
+              Buscar de nuevo
+            </button>
+          )}
+          <button className="btn" onClick={onClose} disabled={phase === "importing"}>
+            {rows.length > 0 ? "Cancelar" : "Cerrar"}
+          </button>
+          {rows.length > 0 && (
+            <button className="btn btn--primary" onClick={importSelected} disabled={busy || toAdd.length === 0}>
+              {toAdd.length > 0 ? `Agregar ${plural(toAdd.length)}` : "Agregar"}
+            </button>
+          )}
+        </>
+      }
+    >
+      {phase === "scanning" && (
+        <div className="discovery__status" role="status">
+          <div className="spinner" />
+          <span>Buscando cámaras… (unos 4 segundos)</span>
+        </div>
+      )}
 
-        {phase === "scanning" && (
-          <div className="discovery__status">
-            <div className="spinner" />
-            <span>Enviando probe ONVIF en multicast (~4s)…</span>
-          </div>
-        )}
+      {phase === "importing" && (
+        <div className="discovery__status" role="status">
+          <div className="spinner" />
+          <span>Agregando {plural(toAdd.length)}…</span>
+        </div>
+      )}
 
-        {phase === "importing" && (
-          <div className="discovery__status">
-            <div className="spinner" />
-            <span>Importando {selectedCount} cámara(s)…</span>
-          </div>
-        )}
+      {phase === "results" && error && (
+        <div className="discovery__empty">
+          <p className="notice notice--error">No se pudo buscar en la red.</p>
+          <ul>
+            <li>Revisa que este equipo esté conectado a la misma red que las cámaras.</li>
+            <li>En Windows: permite la app en el firewall para redes privadas.</li>
+          </ul>
+          <details>
+            <summary className="hint">Ver detalle</summary>
+            <p className="hint">{error}</p>
+          </details>
+        </div>
+      )}
 
-        {phase === "results" && error && (
-          <div className="discovery__error">
-            <strong>Falló el descubrimiento:</strong> {error}
-            <p className="hint">
-              Verifica que tu máquina y las cámaras estén en la misma subred y que
-              tu firewall permita UDP multicast (239.255.255.250:3702).
-            </p>
-          </div>
-        )}
+      {phase === "results" && !error && rows.length === 0 && (
+        <div className="discovery__empty">
+          <p>No se encontró ninguna cámara.</p>
+          <ul>
+            <li>¿Están encendidas y conectadas a la misma red que este equipo?</li>
+            <li>En Windows: ¿la app tiene permiso en el firewall para redes privadas?</li>
+            <li>Si no aparece, agrégala a mano con su dirección IP.</li>
+          </ul>
+        </div>
+      )}
 
-        {phase === "results" && !error && rows.length === 0 && (
-          <div className="discovery__empty">
-            <p>No respondió ninguna cámara ONVIF.</p>
-            <ul className="hint">
-              <li>¿Las cámaras están en la misma subred /24 que esta máquina?</li>
-              <li>¿ONVIF está habilitado en la web de la cámara?</li>
-              <li>¿El firewall permite UDP saliente al 239.255.255.250:3702?</li>
-            </ul>
-          </div>
-        )}
-
-        {phase === "results" && rows.length > 0 && (
+      {phase === "results" && rows.length > 0 && (
+        <>
           <table className="table table--compact">
             <thead>
               <tr>
-                <th></th>
-                <th>IP</th>
-                <th>Modelo</th>
-                <th>Slug a crear</th>
+                <th>
+                  <span className="sr-only">Agregar</span>
+                </th>
+                <th>Nombre</th>
+                <th>Dirección IP</th>
                 <th>Estado</th>
               </tr>
             </thead>
             <tbody>
               {rows.map((row, i) => (
-                <tr key={row.cam.ip} className={row.alreadyImported ? "muted" : ""}>
+                <tr key={row.cam.ip} className={row.alreadyAdded ? "muted" : ""}>
                   <td>
                     <input
                       type="checkbox"
-                      checked={row.selected}
-                      disabled={row.alreadyImported}
+                      checked={row.selected && !row.alreadyAdded}
+                      disabled={row.alreadyAdded}
                       onChange={() => toggle(i)}
+                      aria-label={`Agregar ${nameFor(row.cam)}`}
                     />
                   </td>
+                  <td>{row.cam.name?.trim() || row.cam.hardware?.trim() || "Cámara sin nombre"}</td>
+                  <td>{row.cam.ip}</td>
                   <td>
-                    <code>{row.cam.ip}</code>
-                  </td>
-                  <td>{row.cam.hardware ?? row.cam.name ?? "ONVIF device"}</td>
-                  <td>
-                    <input
-                      className="input--inline"
-                      value={row.slug}
-                      disabled={row.alreadyImported || !row.selected}
-                      onChange={(e) => updateSlug(i, slugify(e.target.value))}
-                    />
-                  </td>
-                  <td>
-                    {row.alreadyImported ? (
-                      <span className="badge badge--muted">Ya existe</span>
+                    {row.alreadyAdded ? (
+                      <span className="badge badge--muted">Ya agregada</span>
                     ) : (
-                      <span className="badge">Listo</span>
+                      <span className="badge">Nueva</span>
                     )}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
-        )}
-
-        {phase === "results" && rows.length > 0 && (
+          {failed.length > 0 && (
+            <p className="form-error">
+              No se pudieron agregar: {failed.join(", ")}. Vuelve a intentar o agrégalas a mano.
+            </p>
+          )}
           <p className="hint">
-            Las cámaras se importan con credenciales <code>admin/admin</code>{" "}
-            (default PTZOptics) y stream <code>/1</code>. Edita cada una después
-            si tu deploy usa otras.
+            Se agregan con el usuario y la contraseña de fábrica. Si los cambiaste, edita la cámara
+            después.
           </p>
-        )}
-
-        <div className="modal__actions">
-          <button className="btn" onClick={onClose} disabled={phase === "importing"}>
-            Cancelar
-          </button>
-          <button
-            className="btn btn--primary"
-            onClick={importSelected}
-            disabled={phase !== "results" || selectedCount === 0}
-          >
-            Importar {selectedCount > 0 ? `(${selectedCount})` : ""}
-          </button>
-        </div>
-      </div>
-    </div>
+        </>
+      )}
+    </Modal>
   );
 }

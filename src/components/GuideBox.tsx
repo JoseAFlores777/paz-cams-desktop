@@ -7,6 +7,10 @@ import type { FollowGuide } from "../types";
 export const DEFAULT_GUIDE: FollowGuide = { x: 0.38, y: 0.25, w: 0.24, h: 0.5 };
 /** Más chico, la cámara no pararía nunca. Igual que `GUIDE_MIN`. */
 const MIN = 0.1;
+/** Qué tan cerca del centro cuenta como centrado (fracción del video).
+ *  Igual que `CENTERED_X` y `CENTERED_Y` en `autotrack.rs`: el círculo del
+ *  centro mide eso, así que la cámara deja el punto amarillo dentro. */
+const CENTERED = { x: 0.02, y: 0.04 };
 
 type Mode = "move" | "nw" | "ne" | "sw" | "se";
 
@@ -43,11 +47,15 @@ interface Props {
   onCommit: (g: FollowGuide) => void;
   /** El punto que se sigue (pecho o centro), si se ve. */
   aim: { x: number; y: number } | null;
+  /** Si se está siguiendo a alguien. Si no, el cuadro se ve tenue y se
+   *  puede acomodar para el próximo seguimiento. */
+  active: boolean;
 }
 
-/** Cuadro guía sobre el video. Solo la etiqueta y las esquinas toman el
- *  mouse: por dentro se puede seguir tocando a otra persona. */
-export function GuideBox({ guide, onChange, onCommit, aim }: Props) {
+/** Cuadro guía sobre el video, con su centro marcado. Solo la etiqueta y
+ *  las esquinas toman el mouse: por dentro se puede seguir tocando a otra
+ *  persona. */
+export function GuideBox({ guide, onChange, onCommit, aim, active }: Props) {
   const drag = useRef<{
     mode: Mode;
     x0: number;
@@ -97,11 +105,20 @@ export function GuideBox({ guide, onChange, onCommit, aim }: Props) {
     aim.x <= guide.x + guide.w &&
     aim.y >= guide.y &&
     aim.y <= guide.y + guide.h;
+  const center = { x: guide.x + guide.w / 2, y: guide.y + guide.h / 2 };
+  const centered =
+    aim !== null &&
+    Math.abs(aim.x - center.x) <= CENTERED.x &&
+    Math.abs(aim.y - center.y) <= CENTERED.y;
 
   return (
     <>
       <div
-        className={`guide-box${aim && !inside ? " guide-box--out" : ""}`}
+        className={[
+          "guide-box",
+          active ? "" : "guide-box--idle",
+          aim && !inside ? "guide-box--out" : "",
+        ].join(" ")}
         style={{
           left: `${guide.x * 100}%`,
           top: `${guide.y * 100}%`,
@@ -125,6 +142,20 @@ export function GuideBox({ guide, onChange, onCommit, aim }: Props) {
           />
         ))}
       </div>
+      <span
+        className={[
+          "guide-center",
+          active ? "" : "guide-center--idle",
+          centered ? "guide-center--on" : "",
+        ].join(" ")}
+        style={{
+          left: `${center.x * 100}%`,
+          top: `${center.y * 100}%`,
+          width: `${CENTERED.x * 200}%`,
+          height: `${CENTERED.y * 200}%`,
+        }}
+        aria-hidden
+      />
       {aim && (
         <span
           className="aim-dot"
