@@ -1,11 +1,25 @@
-# Sidecar de detección IA + auto-tracking
+# Sidecar de detección IA + seguimiento
 # Python 3.11+ recomendado
 
 # OpenCV con FFmpeg para RTSP (versión headless: no instala Qt, ahorra ~150MB)
 opencv-python-headless==4.10.0.84
 
-# Inferencia YOLOv8 (pesos descargados al primer uso, ~6 MB para yolov8n)
+# Inferencia YOLOv8. El modelo (yolov8n.pt) no se descarga aquí: lo baja
+# scripts/fetch-model.sh y Rust lo pasa con --model.
+# No subir a 8.3.41, 8.3.42, 8.3.45 ni 8.3.46: esas versiones de PyPI venían
+# con un minero de criptomonedas (diciembre de 2024).
 ultralytics==8.3.40
+
+# Fijados en la combinación probada (Mac M2, GPU por MPS). Si se suben,
+# volver a probar el ejecutable empaquetado, no solo el virtualenv: build.sh
+# copia a mano las bibliotecas nativas de torchvision y un cambio de nombre
+# las deja fuera sin aviso.
+torch==2.15.0
+torchvision==0.29.2
+
+# Lo usan los seguidores de ultralytics (BoT-SORT). Si falta, ultralytics
+# intenta instalarlo con pip al empezar a seguir, cosa que en la app falla.
+lap>=0.5.12
 
 # Numpy (ultralytics ya lo trae como dep, lo pinneamos para evitar 2.x breaking changes)
 numpy>=1.24,<2.0

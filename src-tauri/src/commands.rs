@@ -2,6 +2,7 @@
 //! Desde React: `import { invoke } from '@tauri-apps/api/core'`
 //! `await invoke('list_cameras')`
 
+use crate::autotrack::{AutoTracker, FollowState};
 use crate::db::{Camera, CameraPreset, DetectionEvent};
 use crate::discovery::{self, DiscoveredCamera};
 use crate::tracker::TrackerManager;
@@ -13,6 +14,20 @@ use tauri::State;
 
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
+}
+
+fn find_camera(state: &AppState, id: &str) -> Result<Camera, String> {
+    state
+        .db
+        .get_camera(id)
+        .map_err(err)?
+        .ok_or_else(|| "Cámara no encontrada".to_string())
+}
+
+/// Un movimiento manual (joystick, home, preset) le quita la cámara al
+/// seguimiento: el operador siempre manda.
+async fn take_manual_control(auto: &AutoTracker, cam: &Camera, reason: &str) {
+    auto.release(&cam.slug, Some(reason.to_string())).await;
 }
 
 // ---------- Cameras ----------
@@ -53,15 +68,16 @@ pub struct MoveArgs {
 }
 
 #[tauri::command]
-pub async fn ptz_move(args: MoveArgs, state: State<'_, AppState>) -> Result<(), String> {
-    let cam = state
-        .db
-        .get_camera(&args.camera_id)
-        .map_err(err)?
-        .ok_or_else(|| "Cámara no encontrada".to_string())?;
+pub async fn ptz_move(
+    args: MoveArgs,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<(), String> {
+    let cam = find_camera(&state, &args.camera_id)?;
     if !cam.ptz_enabled {
         return Err("PTZ no habilitado en esta cámara".into());
     }
+    take_manual_control(&auto, &cam, "Control manual").await;
     let cmd = pan_tilt(
         args.direction,
         args.pan_speed.unwrap_or(12),
@@ -121,12 +137,13 @@ pub async fn ptz_zoom_stop(camera_id: String, state: State<'_, AppState>) -> Res
 }
 
 #[tauri::command]
-pub async fn ptz_home(camera_id: String, state: State<'_, AppState>) -> Result<(), String> {
-    let cam = state
-        .db
-        .get_camera(&camera_id)
-        .map_err(err)?
-        .ok_or_else(|| "Cámara no encontrada".to_string())?;
+pub async fn ptz_home(
+    camera_id: String,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<(), String> {
+    let cam = find_camera(&state, &camera_id)?;
+    take_manual_control(&auto, &cam, "Control manual").await;
     visca_client::send(&cam.ip_address, cam.visca_port, &pan_tilt_home())
         .await
         .map_err(err)
@@ -186,12 +203,10 @@ pub async fn recall_preset_cmd(
     camera_id: String,
     preset: u8,
     state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
 ) -> Result<(), String> {
-    let cam = state
-        .db
-        .get_camera(&camera_id)
-        .map_err(err)?
-        .ok_or_else(|| "Cámara no encontrada".to_string())?;
+    let cam = find_camera(&state, &camera_id)?;
+    take_manual_control(&auto, &cam, "Se llamó un preset").await;
     visca_client::send(&cam.ip_address, cam.visca_port, &recall_preset(preset))
         .await
         .map_err(err)
@@ -229,6 +244,45 @@ pub async fn stop_tracker(
 #[tauri::command]
 pub fn is_tracker_running(camera_id: String, tracker: State<TrackerManager>) -> bool {
     tracker.is_running(&camera_id)
+}
+
+// ---------- Seguir con un clic ----------
+
+/// Empieza a seguir a la persona `track_id` (el número que muestra su caja).
+/// Si se pierde de vista, la cámara va a `lost_preset`, si se indica.
+/// El zoom manual no interrumpe el seguimiento; el joystick, home y los
+/// presets sí.
+#[tauri::command]
+pub async fn follow_target(
+    camera_id: String,
+    track_id: u32,
+    lost_preset: Option<u8>,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<(), String> {
+    let cam = find_camera(&state, &camera_id)?;
+    auto.follow(&cam, track_id, lost_preset).await
+}
+
+#[tauri::command]
+pub async fn release_target(
+    camera_id: String,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<(), String> {
+    let cam = find_camera(&state, &camera_id)?;
+    auto.release(&cam.slug, None).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_follow_state(
+    camera_id: String,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<FollowState, String> {
+    let cam = find_camera(&state, &camera_id)?;
+    Ok(auto.state(&cam.slug).await)
 }
 
 // ---------- Streams ----------

@@ -1,14 +1,16 @@
-//! Gestor del sidecar Python que hace detección + auto-tracking.
+//! Gestor del detector (tracker.py empaquetado con PyInstaller).
 //!
-//! Por cada cámara con tracking habilitado, se lanza un proceso Python
-//! que lee RTSP, corre YOLOv8 y emite eventos JSON por stdout.
-//! Los eventos se reenvían al frontend vía Tauri events.
+//! Por cada cámara se lanza un proceso que lee RTSP, corre YOLOv8 con
+//! BoT-SORT y emite mensajes JSON por stdout: las personas que ve, cada una
+//! con un número fijo. Los mensajes van a `AutoTracker` (que mueve la cámara
+//! hacia quien el operador eligió) y a la interfaz (evento "tracker-event").
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
@@ -17,11 +19,36 @@ use tokio::sync::broadcast;
 
 use crate::db::{Camera, DetectionEvent, Db};
 
-/// Mensaje emitido por el Python sidecar (una línea JSON por mensaje).
+/// Una persona u objeto en un cuadro, con el número que le dio BoT-SORT.
+/// La caja va normalizada (0..1) respecto al cuadro.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackObject {
+    pub id: u32,
+    pub label: String,
+    pub score: f32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Mensaje emitido por el detector (una línea JSON por mensaje).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TrackerMessage {
-    Started { camera_slug: String },
+    Started {
+        camera_slug: String,
+        /// Dónde corre la detección: "mps" (GPU de Apple), "cuda" o "cpu".
+        #[serde(default)]
+        device: Option<String>,
+    },
+    /// Todo lo que se ve en un cuadro. Llega en cada cuadro analizado,
+    /// aunque venga vacío.
+    Tracks {
+        camera_slug: String,
+        objects: Vec<TrackObject>,
+    },
+    /// Una vez por etiqueta cada pocos segundos: alimenta el historial.
     Detection {
         camera_slug: String,
         label: String,
@@ -32,15 +59,21 @@ pub enum TrackerMessage {
         w: f32,
         h: f32,
     },
-    TrackOffset {
-        camera_slug: String,
-        // offset normalizado (-1..1) del centro del objeto al centro del frame
-        dx: f32,
-        dy: f32,
-    },
     Error { camera_slug: String, message: String },
     Stopped { camera_slug: String },
 }
+
+/// Ejecutable del detector dentro de los recursos de la app
+/// (bundle.resources lleva sidecar/tracker-dist/ a detector/). La carpeta no
+/// se llama "tracker" porque así se llamaba el sidecar anterior, de un solo
+/// archivo, y en target/ de una compilación vieja chocan.
+#[cfg(windows)]
+const TRACKER_EXE: &str = "detector/tracker.exe";
+#[cfg(not(windows))]
+const TRACKER_EXE: &str = "detector/tracker";
+
+/// Cada cuánto como mínimo se le mandan las cajas a la interfaz (~15 por s).
+const UI_TRACKS_EVERY: Duration = Duration::from_millis(66);
 
 #[derive(Clone)]
 pub struct TrackerManager {
@@ -106,26 +139,26 @@ impl TrackerManager {
             .app_data_dir()
             .context("No se pudo obtener app data dir")?;
 
-        // El binario sidecar se llama "tracker" y Tauri lo resuelve según OS.
-        // --tracking va siempre en 1: AutoTracker decide con el valor de la
-        // base en cada mensaje, así activar el auto-tracking en Configuración
-        // funciona sin reiniciar el tracker.
+        // El detector es una carpeta (PyInstaller --onedir) que viaja como
+        // recurso de la app, no un sidecar de un solo archivo: así arranca en
+        // segundos en vez de desempaquetar ~220 MB cada vez.
+        let exe = self
+            .app
+            .path()
+            .resolve(TRACKER_EXE, BaseDirectory::Resource)
+            .context("No se pudo ubicar la carpeta de recursos de la app")?;
+        if !exe.exists() {
+            anyhow::bail!(
+                "Falta el detector en {}. Corre src-tauri/sidecar/tracker/build.sh y vuelve a compilar.",
+                exe.display()
+            );
+        }
         let cmd = self
             .app
             .shell()
-            .sidecar("tracker")
-            .context("No se pudo encontrar sidecar 'tracker'. ¿Lo compilaste con PyInstaller?")?
+            .command(exe)
             .current_dir(work_dir)
-            .args([
-                "--slug",
-                &camera.slug,
-                "--rtsp",
-                &rtsp_url,
-                "--tracking",
-                "1",
-                "--model",
-                &model,
-            ]);
+            .args(["--slug", &camera.slug, "--rtsp", &rtsp_url, "--model", &model]);
 
         // Tauri 2: spawn() devuelve (Receiver<CommandEvent>, CommandChild),
         // ya line-buffered por default. No necesitamos tocar Stdio.
@@ -145,9 +178,26 @@ impl TrackerManager {
         let slug = camera.slug.clone();
 
         tokio::spawn(async move {
-            let publish = |msg: TrackerMessage| {
+            // AutoTracker recibe todos los cuadros; la interfaz, a lo sumo
+            // UI_TRACKS_EVERY: dibujar cajas a 30 por segundo no se nota y
+            // carga el WebView.
+            let mut last_ui_tracks: Option<Instant> = None;
+            let mut publish = |msg: TrackerMessage| {
+                let to_ui = match &msg {
+                    TrackerMessage::Tracks { .. } => {
+                        let now = Instant::now();
+                        let due = last_ui_tracks.map_or(true, |t| now.duration_since(t) >= UI_TRACKS_EVERY);
+                        if due {
+                            last_ui_tracks = Some(now);
+                        }
+                        due
+                    }
+                    _ => true,
+                };
                 let _ = bus.send(msg.clone());
-                let _ = app.emit("tracker-event", &msg);
+                if to_ui {
+                    let _ = app.emit("tracker-event", &msg);
+                }
             };
             let mut reported_error = false;
             while let Some(event) = rx.recv().await {
@@ -252,14 +302,13 @@ impl TrackerManager {
     }
 }
 
-/// Cierra el tracker y el proceso Python que lanza.
+/// Cierra el detector.
 ///
-/// El binario de PyInstaller (--onefile) es un lanzador que arranca Python
-/// como proceso hijo. `CommandChild::kill` manda SIGKILL solo al lanzador:
-/// el hijo quedaba huérfano, con la conexión RTSP abierta, usando CPU y
-/// mandando detecciones por la misma tubería, así que la cámara seguía al
-/// sujeto aunque se hubiera pulsado "Detener". Con SIGTERM el lanzador le
-/// pasa la señal al hijo y tracker.py se cierra limpio.
+/// Con SIGTERM tracker.py avisa "stopped" y suelta la conexión RTSP. No se
+/// usa `CommandChild::kill` de entrada: manda SIGKILL, y con el empaquetado
+/// anterior (PyInstaller --onefile, un lanzador con Python como proceso hijo)
+/// dejaba huérfano a Python, que seguía detectando y moviendo la cámara
+/// después de pulsar "Detener". Si no responde, se fuerza a él y a sus hijos.
 #[cfg(unix)]
 async fn terminate(child: CommandChild) {
     use std::time::Duration;
@@ -366,6 +415,25 @@ mod tests {
             active: true,
             created_at: chrono::Utc::now(),
         }
+    }
+
+    #[test]
+    fn entiende_los_mensajes_del_detector() {
+        let m: TrackerMessage = serde_json::from_str(
+            r#"{"type":"tracks","camera_slug":"c","objects":[{"id":3,"label":"person","score":0.91,"x":0.1,"y":0.2,"w":0.3,"h":0.4}]}"#,
+        )
+        .unwrap();
+        let TrackerMessage::Tracks { objects, .. } = m else { panic!("debía ser tracks") };
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].id, 3);
+
+        let m: TrackerMessage =
+            serde_json::from_str(r#"{"type":"tracks","camera_slug":"c","objects":[]}"#).unwrap();
+        assert!(matches!(m, TrackerMessage::Tracks { objects, .. } if objects.is_empty()));
+
+        // Un detector viejo no manda "device".
+        let m: TrackerMessage = serde_json::from_str(r#"{"type":"started","camera_slug":"c"}"#).unwrap();
+        assert!(matches!(m, TrackerMessage::Started { device: None, .. }));
     }
 
     #[test]

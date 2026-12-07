@@ -8,7 +8,7 @@ src-tauri/gen/schemas/
 
 # Sidecars: binarios generados, no se versionan.
 #   go2rtc  → ./scripts/fetch-go2rtc.sh (o .ps1 en Windows)
-#   tracker → cd src-tauri/sidecar/tracker && ./build.sh
+#   detector → cd src-tauri/sidecar/tracker && ./build.sh  (carpeta tracker-dist/)
 src-tauri/sidecar/go2rtc-*
 src-tauri/sidecar/tracker-*
 

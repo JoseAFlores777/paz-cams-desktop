@@ -22,6 +22,8 @@ export interface Camera {
   rtsp_user: string | null;
   rtsp_password: string | null;
   ptz_enabled: boolean;
+  /** Ya no se usa: seguir a alguien se elige con un clic en el video. Se
+   *  conserva porque la columna sigue en la base. */
   tracking_enabled: boolean;
   active: boolean;
   created_at: string;
@@ -59,8 +61,21 @@ export interface DiscoveredCamera {
   location: string | null;
 }
 
+/** Una persona u objeto que ve el detector, con su número fijo entre
+ *  cuadros. La caja va normalizada (0..1) respecto al cuadro. */
+export interface TrackObject {
+  id: number;
+  label: string;
+  score: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export type TrackerMessage =
-  | { type: "started"; camera_slug: string }
+  | { type: "started"; camera_slug: string; device?: string | null }
+  | { type: "tracks"; camera_slug: string; objects: TrackObject[] }
   | {
       type: "detection";
       camera_slug: string;
@@ -71,6 +86,14 @@ export type TrackerMessage =
       w: number;
       h: number;
     }
-  | { type: "track_offset"; camera_slug: string; dx: number; dy: number }
   | { type: "error"; camera_slug: string; message: string }
   | { type: "stopped"; camera_slug: string };
+
+/** Seguimiento de una persona elegida con un clic (evento "follow-state"). */
+export interface FollowState {
+  camera_slug: string;
+  state: "following" | "searching" | "idle";
+  target_id: number | null;
+  /** Por qué se dejó de seguir, cuando `state` es "idle". */
+  reason: string | null;
+}

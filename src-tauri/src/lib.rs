@@ -14,7 +14,7 @@ use crate::autotrack::AutoTracker;
 use crate::db::Db;
 use crate::go2rtc::Go2rtcManager;
 use crate::tracker::TrackerManager;
-use std::sync::Arc;
+use std::time::Duration;
 use tauri::Manager;
 
 pub struct AppState {
@@ -61,31 +61,29 @@ pub fn run() {
             });
             app.manage(go2rtc);
 
-            // Auto-tracker: escucha eventos del bus, manda comandos VISCA
-            let auto = AutoTracker::default();
-            let app_handle = app.handle().clone();
+            // Seguir con un clic: escucha al detector y mueve la cámara hacia
+            // la persona elegida. El tic detiene la cámara si el detector deja
+            // de mandar cuadros a mitad de un movimiento.
+            let auto = AutoTracker::new(app.handle().clone());
             let mut rx = tracker.subscribe();
             let auto_clone = auto.clone();
             tauri::async_runtime::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(200));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
-                    match rx.recv().await {
-                        Ok(msg) => {
-                            // Re-leemos cámaras en cada batch para reflejar cambios
-                            // de configuración sin reiniciar el bus.
-                            if let Some(state) = app_handle.try_state::<AppState>() {
-                                if let Ok(cams) = state.db.list_cameras() {
-                                    auto_clone.handle(&msg, &cams).await;
-                                }
+                    tokio::select! {
+                        msg = rx.recv() => match msg {
+                            Ok(msg) => auto_clone.handle(&msg).await,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                log::warn!("El seguimiento se atrasó {} mensajes", n);
                             }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            log::warn!("Auto-tracker se atrasó {} mensajes", n);
-                        }
-                        Err(_) => break,
+                            Err(_) => break,
+                        },
+                        _ = tick.tick() => auto_clone.tick().await,
                     }
                 }
             });
-            app.manage(Arc::new(auto));
+            app.manage(auto);
 
             Ok(())
         })
@@ -113,6 +111,9 @@ pub fn run() {
             commands::start_tracker,
             commands::stop_tracker,
             commands::is_tracker_running,
+            commands::follow_target,
+            commands::release_target,
+            commands::get_follow_state,
             commands::reload_streams,
             commands::webrtc_offer,
             commands::list_events,
@@ -129,9 +130,16 @@ pub fn run() {
         });
 }
 
-/// Detiene los trackers y go2rtc. Se puede llamar más de una vez: al cerrar
-/// la ventana y otra vez al salir, la segunda no encuentra nada que detener.
+/// Detiene los seguimientos, los trackers y go2rtc. Se puede llamar más de
+/// una vez: al cerrar la ventana y otra vez al salir, la segunda no encuentra
+/// nada que detener.
 fn stop_sidecars(app: &tauri::AppHandle) {
+    if let Some(auto) = app.try_state::<AutoTracker>() {
+        let auto = (*auto).clone();
+        tauri::async_runtime::block_on(async move {
+            auto.release_all().await;
+        });
+    }
     if let Some(tracker) = app.try_state::<TrackerManager>() {
         let tm = (*tracker).clone();
         tauri::async_runtime::block_on(async move {

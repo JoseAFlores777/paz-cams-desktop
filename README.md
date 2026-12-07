@@ -1,6 +1,6 @@
 # Paz Ópticas — Camera Management Desktop App
 
-App de escritorio nativa (Windows/Mac/Linux) para gestión de cámaras PTZOptics con detección de personas/objetos por IA, auto-tracking y video en vivo de baja latencia (<200 ms en LAN).
+App de escritorio nativa (Windows/Mac/Linux) para gestión de cámaras PTZOptics con detección de personas/objetos por IA, "seguir a una persona" con un clic y video en vivo de baja latencia (<200 ms en LAN).
 
 ## Arquitectura
 
@@ -19,22 +19,22 @@ Todo corre **localmente** en una sola máquina conectada a la LAN de las cámara
 │  │ Backend Rust (mismo proceso)                     │   │
 │  │  - Cliente VISCA UDP (~30-80ms latencia)         │   │
 │  │  - SQLite local (cámaras, presets, eventos)      │   │
-│  │  - Auto-tracker: detecciones → comandos VISCA    │   │
+│  │  - Seguir a una persona → comandos VISCA         │   │
 │  │  - Lanza y supervisa sidecars                    │   │
 │  └────────┬───────────────────────────┬─────────────┘   │
 │           │                           │                 │
 │  ┌────────▼─────────┐    ┌────────────▼──────────────┐  │
-│  │ go2rtc sidecar   │    │ Python tracker sidecar    │  │
-│  │ (Go, ~17 MB)     │    │ (PyInstaller, ~150 MB)    │  │
+│  │ go2rtc sidecar   │    │ Detector Python           │  │
+│  │ (Go, ~17 MB)     │    │ (PyInstaller, ~860 MB)    │  │
 │  │ RTSP → WebRTC    │    │ OpenCV + YOLOv8           │  │
-│  │ localhost:1984   │    │ Detección + tracking      │  │
+│  │ localhost:1984   │    │ Número por persona        │  │
 │  └────────┬─────────┘    └────────────┬──────────────┘  │
 └───────────┼───────────────────────────┼─────────────────┘
             │ RTSP                      │ RTSP + stdout JSON
             ▼                           ▼
       Cámaras PTZOptics (LAN: 192.168.1.100, 101, 102)
             ▲
-            │ VISCA UDP/1259 (control PTZ + auto-tracking)
+            │ VISCA UDP/1259 (control PTZ y seguimiento)
             └──── desde Backend Rust
 ```
 
@@ -43,8 +43,8 @@ Todo corre **localmente** en una sola máquina conectada a la LAN de las cámara
 1. Las cámaras PTZOptics emiten RTSP en su red local.
 2. **go2rtc** consume el RTSP y lo expone como WebRTC, solo en esta máquina (API en `127.0.0.1:1984`).
 3. El frontend React crea el `RTCPeerConnection` y el backend Rust negocia con go2rtc (offer/answer SDP) → video con latencia 80-150 ms.
-4. **Python sidecar** (uno por cámara con tracking) lee RTSP, corre YOLOv8 cada 2 frames, emite eventos JSON por stdout.
-5. El Rust backend persiste detecciones en SQLite, reenvía eventos al frontend (Tauri events) y aplica auto-tracking calculando la dirección que necesita la cámara para centrar al sujeto.
+4. **Detector Python** (uno por cámara, se inicia desde la página de la cámara) lee el stream `/2`, corre YOLOv8 sobre el cuadro más reciente y le da a cada persona un número que se mantiene entre cuadros (BoT-SORT). Manda por stdout, en JSON, las cajas de cada cuadro.
+5. El backend Rust guarda las detecciones en SQLite, le pasa las cajas a la interfaz (que las dibuja y las deja tocar) y, si el operador tocó a alguien, mueve la cámara para mantener a esa persona en cuadro (`autotrack.rs`).
 6. Comandos VISCA salen del Rust por UDP/1259 directo a la cámara.
 
 ## Estructura
@@ -88,15 +88,15 @@ paz-cams-desktop/
 │   │   ├── commands.rs         # Endpoints @tauri::command
 │   │   ├── visca.rs            # Builder de bytes VISCA (con tests)
 │   │   ├── visca_client.rs     # UDP client async
-│   │   ├── autotrack.rs        # PID controller para tracking
-│   │   ├── tracker.rs          # Spawn + supervisión Python sidecar
+│   │   ├── autotrack.rs        # Seguir a una persona: velocidad, re-encuentro, plan B
+│   │   ├── tracker.rs          # Lanza y supervisa el detector Python
 │   │   ├── go2rtc.rs           # Spawn + config dinámica de go2rtc
 │   │   └── db.rs               # SQLite (rusqlite)
 │   └── sidecar/
 │       └── tracker/
-│           ├── tracker.py      # YOLOv8 + RTSP + auto-tracking
+│           ├── tracker.py      # YOLOv8 + BoT-SORT: cajas con número por persona
 │           ├── requirements.txt
-│           └── build.sh        # Empaqueta a binario con PyInstaller
+│           └── build.sh        # Empaqueta en carpeta con PyInstaller (→ ../tracker-dist)
 │
 └── scripts/
     ├── fetch-go2rtc.sh         # Descarga binario go2rtc para tu OS
@@ -144,9 +144,16 @@ cd src-tauri/sidecar/tracker
 cd ../../..
 ```
 
-El script crea un venv, instala `opencv-python-headless` + `ultralytics`, y empaqueta todo con PyInstaller en `src-tauri/sidecar/tracker-<target-triple>(.exe)`. El modelo **no** va dentro de este binario: se descarga en el paso siguiente.
+El script crea un venv limpio, instala las versiones fijadas en `requirements.txt` (ultralytics, PyTorch, torchvision, OpenCV, `lap`) y empaqueta todo con PyInstaller **en carpeta** (`--onedir`) en `src-tauri/sidecar/tracker-dist/`. Tauri copia esa carpeta dentro de la app como `detector/` y Rust lanza `detector/tracker` desde ahí. El modelo **no** va dentro: se descarga en el paso siguiente.
 
-> Esto tarda 5-10 min y produce un binario de ~220 MB. Es el tamaño de OpenCV + PyTorch. Es lo que pesa la IA.
+> Tarda 5-10 min y la carpeta pesa ~860 MB (PyTorch y OpenCV). Va en carpeta y no en un solo archivo porque un solo archivo se desempaqueta en cada arranque: el detector tardaba ~50 s en estar listo. En carpeta arranca en ~4 s.
+
+Dos detalles que el script ya resuelve, por si alguien lo toca:
+
+- torchvision carga sus bibliotecas nativas (`_C_stable.so`, con el `nms` que usa YOLO) por ruta, y PyInstaller no las recoge solo. `build.sh` las agrega a mano. Si faltan, el detector arranca pero falla en cada cuadro con `operator torchvision::nms does not exist`. Por eso `torch` y `torchvision` van fijados: si se suben, hay que probar el ejecutable empaquetado, no solo el venv.
+- PyInstaller le da a matplotlib (lo importa ultralytics) una carpeta temporal nueva en cada arranque y reconstruye su caché de fuentes cada vez (~10 s). `tracker.py` la fija en la carpeta de datos de la app cuando corre empaquetado.
+
+`build.sh` es para Mac y Linux.
 
 ### 3b. Descargar el modelo de detección
 
@@ -190,9 +197,19 @@ Produce instaladores en `src-tauri/target/release/bundle/`:
    - **Path RTSP**: `/1` (stream principal H.264) o `/2` (stream secundario más liviano)
    - **Puerto VISCA**: 1259 (UDP, default PTZOptics)
    - **PTZ habilitado**: ✓
-   - **Auto-tracking IA**: marca solo si quieres que la cámara siga personas automáticamente
 3. Guardar → la app reconfigura go2rtc en caliente y el video aparece en **En vivo**.
-4. Click en una cámara → ahí tienes joystick, zoom, presets y botón para iniciar/detener tracking IA.
+4. Click en una cámara → ahí tienes joystick, zoom, presets y **Seguir a una persona**.
+
+## Seguir a una persona
+
+En la página de una cámara, tarjeta **Seguir a una persona**:
+
+1. **▶ Iniciar detector**. Cuando dice "● Detector activo (GPU de Apple)", cada persona en el video tiene una caja con su número (#3).
+2. **Toca la caja** de quien quieres seguir. Se pone amarilla ("Siguiendo #3") y la cámara gira para mantenerla en cuadro.
+3. Para dejar de seguir: **Soltar** o la tecla **Esc**. Tocar el joystick, **Ir a inicio** o un preset también devuelven el control manual al instante. El **zoom no**: puedes acercar o alejar mientras sigue.
+4. Si alguien se cruza y la persona desaparece, la cámara espera unos segundos a que reaparezca cerca (aunque el detector le dé otro número). Si no vuelve, hace lo que diga **Si se pierde de vista**: quedarse quieta o ir a un preset (por ejemplo un plano general). Se guarda por cámara.
+
+Necesita PTZ habilitado. El primer arranque del detector después de instalar o compilar tarda bastante más (30 s o más) porque macOS revisa sus bibliotecas; los siguientes, ~4 s.
 
 ## Configuración recomendada de las PTZOptics
 
@@ -202,27 +219,27 @@ En la web de la cámara (`http://<IP_camara>`):
 - **System > Network > VISCA over IP**: enable, puerto 1259, modo UDP
 - **Video > Codec**: H.264 (no H.265 — el WebView no lo decodifica eficientemente)
 - **Video > Stream 1**: 1920×1080 @ 25 fps, bitrate 2-4 Mbps (suficiente para LAN)
-- **Video > Stream 2**: 640×360 @ 10 fps, bitrate 512 kbps (úsalo para tracking IA)
+- **Video > Stream 2**: 640×360 a 30 fps. Lo lee el detector
 
-Si usas el Stream 2 para tracking, ajusta el `rtsp_path` a `/2` para esa cámara — el modelo YOLO corre 4× más rápido en 640×360.
+El detector lee siempre el Stream 2 (`/2`), aunque la cámara use `/1` para el video: YOLO reduce la imagen a 640 px de todas formas, y en 1080p no alcanzaba los 30 fps.
 
 ## Optimizaciones de latencia
 
 - **WebRTC sin STUN** en `WebRtcPlayer.tsx` (`iceServers: []`) y en go2rtc (`ice_servers: []`): no hay NAT en LAN, y con STUN go2rtc tardaba ~5 s en responder cada conexión.
 - **go2rtc usa UDP** para WebRTC, transporte directo cámara → app.
 - **VISCA por UDP** (no TCP): comandos PTZ fire-and-forget en ~50ms.
-- **Frame skip 2** en YOLO: detecta cada 2 frames, libera CPU para video.
-- **Modelo `yolov8n`** (nano): el más rápido, ~30 FPS en CPU moderna.
+- **El detector mira siempre el cuadro más reciente**: si analiza más lento que la cámara, se salta cuadros en vez de acumular atraso.
+- **Modelo `yolov8n`** (nano) en la GPU de Apple (MPS) o NVIDIA (CUDA) si hay; si no, CPU. ~30 cuadros/s en una Mac M2.
 
 ## Notas técnicas relevantes
 
 **Bytes VISCA validados contra spec PTZOptics**: en `src-tauri/src/visca.rs` hay tests unitarios que verifican que cada comando coincida byte por byte con el VISCA over IP Command List oficial de PTZOptics.
 
-**Auto-tracking**: el algoritmo en `autotrack.rs` calcula offset normalizado (-1..1) del centro del sujeto al centro del frame, usa una zona muerta del 10% para evitar oscilaciones, y rate-limita comandos a un máximo de uno cada 120 ms. La velocidad es proporcional al offset (más lejos → más rápido).
+**Seguir a una persona** (`autotrack.rs`): apunta al centro horizontal y al tercio superior del cuerpo. No se mueve mientras la persona esté dentro de una zona muerta (12% del ancho, 25% del alto) y, ya en movimiento, sigue hasta la mitad de esa zona, para no arrancar y frenar a cada rato. La velocidad crece con la distancia al centro (máximo 14 de 24 en pan). Manda como mucho una orden cada 120 ms y repite la vigente cada segundo. Si la persona deja de verse frena a los 300 ms, la busca 4 s (otra persona del mismo tipo y tamaño parecido, a menos de un cuarto de cuadro de donde estaba) y después aplica el plan B. Los tests de `autotrack.rs` cubren cada caso sin cámara.
 
 **Persistencia**: SQLite en `<app data dir>/paz-cams.db`. La DB se crea automáticamente al primer arranque. Puedes inspeccionarla con cualquier cliente SQLite.
 
-**Multi-cámara**: cada cámara con tracking lanza su propio proceso Python independiente. Con 3 cámaras 640×360 en CPU AMD Ryzen 5 / Intel i5 moderna, esperas ~50% de CPU total. Más allá de eso, considera GPU NVIDIA (ultralytics detecta CUDA automáticamente) o un Coral USB.
+**Multi-cámara**: cada cámara con el detector activo lanza su propio proceso Python independiente. Con 3 cámaras 640×360 en CPU AMD Ryzen 5 / Intel i5 moderna, esperas ~50% de CPU total. Más allá de eso, considera GPU NVIDIA (ultralytics detecta CUDA automáticamente) o un Coral USB.
 
 ## Troubleshooting
 
@@ -236,18 +253,25 @@ Si usas el Stream 2 para tracking, ajusta el `rtsp_path` a `/2` para esa cámara
 - Algunos modelos PTZOptics tienen una opción "VISCA over IP TCP" que **deshabilita** el modo UDP. Asegúrate que esté en UDP.
 - Prueba un comando manual: `echo -ne '\x81\x01\x06\x04\xff' | nc -u -w1 192.168.1.100 1259` debe llevar la cámara a home.
 
-**El tracking IA no inicia**:
-- El error aparece en la tarjeta "Detección IA" de la cámara.
-- Verifica que el binario sidecar y el modelo existen: `ls src-tauri/sidecar/tracker-* src-tauri/sidecar/yolov8n.pt`
-- El detector tarda cerca de un minuto en arrancar ("Iniciando el detector..."): PyInstaller desempaqueta ~220 MB cada vez.
+**El detector no inicia**:
+- El error aparece en la tarjeta "Seguir a una persona" de la cámara.
+- Verifica que el detector y el modelo existen: `ls src-tauri/sidecar/tracker-dist/tracker src-tauri/sidecar/yolov8n.pt`. Si falta, la app dice "Falta el detector en …": corre `build.sh`.
+- El primer arranque después de instalar tarda 30 s o más (macOS revisa las bibliotecas). Si siempre tarda eso, revisa que el build sea el de carpeta (`tracker-dist/`), no el viejo de un solo archivo.
 - Mira los logs de la app: en dev, la consola muestra `[tracker:slug] ...` con stderr del Python.
+- `operator torchvision::nms does not exist`: al ejecutable le faltan las bibliotecas nativas de torchvision. Vuelve a correr `build.sh` tal cual.
 - Si dice "Falta ultralytics", el build de PyInstaller falló — repítelo.
+
+**La cámara va a los presets pero no se mueve con el joystick ni al seguir**:
+- Si a una orden de movimiento la cámara contesta `90 61 41 FF` ("no ejecutable"), es un estado de la cámara, no de la app. Nos pasó con la PTZOptics de prueba: rechazaba joystick, zoom e "Ir a inicio", pero aceptaba ir a una posición. Reiniciarla no lo arregló. Revisa su página web y el control remoto.
 
 ## Roadmap
 
 - [x] WebRTC video con go2rtc, latencia <200 ms
 - [x] Control PTZ vía VISCA UDP nativo en Rust
-- [x] Detección IA con YOLOv8 + auto-tracking
+- [x] Detección IA con YOLOv8
+- [x] Seguir a una persona con un clic (número estable por persona, soltar, plan B si se pierde)
+- [ ] Encuadre inteligente: seguir a un grupo, tamaño de plano con zoom, velocidad según el zoom, zonas del escenario
+- [ ] Más robusto: reconocer a quien se sigue por su ropa, cámara fija de plano abierto para elegir, atajos de teclado
 - [x] SQLite local para persistencia
 - [x] CRUD de cámaras con reload en caliente de go2rtc
 - [ ] Grabación local de eventos (clips MP4)

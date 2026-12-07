@@ -1,10 +1,39 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { api } from "../lib/api";
-import type { Camera, CameraPreset, PtzDirection, TrackerMessage } from "../types";
+import { labelEs } from "../lib/labels";
+import type { Camera, CameraPreset, PtzDirection, TrackObject, TrackerMessage } from "../types";
 import { PtzJoystick } from "./PtzJoystick";
-import { useCameraTrackerState, useTrackerEvents } from "../hooks/useTrackerEvents";
+import { useFollowState, useTrackerEvents, useTracks } from "../hooks/useTrackerEvents";
 import { WebRtcPlayer } from "./WebRtcPlayer";
+
+const deviceEs: Record<string, string> = {
+  mps: "GPU de Apple",
+  cuda: "GPU NVIDIA",
+  cpu: "CPU, más lento",
+};
+
+/** Preset al que va la cámara si pierde de vista a quien sigue. Se guarda
+ *  por cámara en este equipo (no en la base). */
+function useLostPreset(cameraId: string | undefined) {
+  const key = cameraId ? `paz-cams:lost-preset:${cameraId}` : null;
+  const [value, setValue] = useState<number | null>(null);
+  useEffect(() => {
+    const saved = key ? localStorage.getItem(key) : null;
+    setValue(saved ? Number(saved) : null);
+  }, [key]);
+  const save = (v: number | null) => {
+    setValue(v);
+    if (!key) return;
+    if (v === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, String(v));
+  };
+  return [value, save] as const;
+}
+
+function boxTag(o: TrackObject) {
+  return o.label === "person" ? `#${o.id}` : `${labelEs[o.label] ?? o.label} #${o.id}`;
+}
 
 export function CameraDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -15,11 +44,22 @@ export function CameraDetailPage() {
   // "started" llega cuando ya está detectando.
   const [trackerReady, setTrackerReady] = useState(false);
   const [trackerError, setTrackerError] = useState<string | null>(null);
+  const [device, setDevice] = useState<string | null>(null);
+  const [followError, setFollowError] = useState<string | null>(null);
+  const [lostPreset, setLostPreset] = useLostPreset(id);
   const [showPresetModal, setShowPresetModal] = useState(false);
   const [newPresetNum, setNewPresetNum] = useState(1);
   const [newPresetName, setNewPresetName] = useState("");
 
-  const detection = useCameraTrackerState(camera?.slug ?? "");
+  const objects = useTracks(camera?.slug ?? "");
+  const follow = useFollowState(camera?.id, camera?.slug);
+  const following = follow !== null && follow.state !== "idle";
+  // Las cajas grandes (gente cerca) abajo y las pequeñas encima: así se
+  // puede tocar a alguien del fondo aunque quede dentro de otra caja.
+  const boxes = useMemo(
+    () => [...objects].sort((a, b) => b.w * b.h - a.w * a.h),
+    [objects],
+  );
   const moveDebounce = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -36,14 +76,16 @@ export function CameraDetailPage() {
   const onTrackerEvent = useCallback(
     (msg: TrackerMessage) => {
       if (msg.camera_slug !== slug) return;
-      if (msg.type === "started" || msg.type === "detection") {
+      if (msg.type === "started" || msg.type === "tracks" || msg.type === "detection") {
         setTrackerReady(true);
         setTrackerError(null);
+        if (msg.type === "started") setDevice(msg.device ?? null);
       } else if (msg.type === "error") {
         setTrackerError(msg.message);
       } else if (msg.type === "stopped") {
         setTrackerOn(false);
         setTrackerReady(false);
+        setDevice(null);
       }
     },
     [slug],
@@ -87,6 +129,36 @@ export function CameraDetailPage() {
     }
   };
 
+  // Si el preset de respaldo se borró de la lista, no se usa.
+  const fallbackPreset =
+    lostPreset !== null && presets.some((p) => p.preset_number === lostPreset)
+      ? lostPreset
+      : null;
+
+  const startFollow = async (trackId: number) => {
+    if (!camera) return;
+    setFollowError(null);
+    try {
+      await api.followTarget(camera.id, trackId, fallbackPreset);
+    } catch (e) {
+      setFollowError(String(e));
+    }
+  };
+
+  const releaseFollow = useCallback(() => {
+    if (camera) api.releaseTarget(camera.id).catch(console.error);
+  }, [camera]);
+
+  // Esc suelta a quien se sigue, sin tener que buscar el botón.
+  useEffect(() => {
+    if (!following) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") releaseFollow();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [following, releaseFollow]);
+
   const createPreset = async () => {
     if (!camera || !newPresetName.trim()) return;
     const p = await api.savePreset(camera.id, newPresetNum, newPresetName.trim());
@@ -111,48 +183,108 @@ export function CameraDetailPage() {
       <div className="detail">
         <div className="detail__video">
           <WebRtcPlayer slug={camera.slug} muted={false} />
-          {detection && (
-            <div
-              className="detail__bbox"
-              style={{
-                left: `${detection.bbox[0] * 100}%`,
-                top: `${detection.bbox[1] * 100}%`,
-                width: `${detection.bbox[2] * 100}%`,
-                height: `${detection.bbox[3] * 100}%`,
-              }}
-            >
-              <span>
-                {detection.label} {Math.round(detection.score * 100)}%
-              </span>
-            </div>
-          )}
+          {boxes.map((o) => {
+            const isTarget = following && follow?.target_id === o.id;
+            const tag = boxTag(o);
+            return (
+              <button
+                key={o.id}
+                type="button"
+                className={[
+                  "track-box",
+                  isTarget ? "track-box--followed" : "",
+                  o.y < 0.06 ? "track-box--tag-inside" : "",
+                ].join(" ")}
+                style={{
+                  left: `${o.x * 100}%`,
+                  top: `${o.y * 100}%`,
+                  width: `${o.w * 100}%`,
+                  height: `${o.h * 100}%`,
+                }}
+                disabled={!camera.ptz_enabled}
+                onClick={() => startFollow(o.id)}
+                title={isTarget ? `Siguiendo a ${tag}` : `Seguir a ${tag}`}
+                aria-label={isTarget ? `Siguiendo a ${tag}` : `Seguir a ${tag}`}
+              >
+                <span className="track-box__tag">
+                  {isTarget ? `Siguiendo ${tag}` : tag}
+                </span>
+              </button>
+            );
+          })}
           <span className="badge badge--live">EN VIVO</span>
         </div>
 
         <div className="detail__controls">
           <section className="card">
             <header>
-              <h3>Detección IA</h3>
+              <h3>Seguir a una persona</h3>
             </header>
             <button
               className={`btn ${trackerOn ? "btn--danger" : "btn--primary"} btn--block`}
               onClick={toggleTracker}
             >
-              {trackerOn ? "■ Detener tracking" : "▶ Iniciar tracking"}
+              {trackerOn ? "■ Detener detector" : "▶ Iniciar detector"}
             </button>
             {trackerOn && !trackerError && (
               <p className={`small tracker-status${trackerReady ? " tracker-status--ok" : ""}`}>
-                {trackerReady ? "● Detector activo" : "Iniciando el detector..."}
+                {trackerReady
+                  ? `● Detector activo${device ? ` (${deviceEs[device] ?? device})` : ""}`
+                  : "Iniciando el detector..."}
               </p>
             )}
             {trackerError && (
               <p className="small tracker-status tracker-status--error">⚠ {trackerError}</p>
             )}
+
+            {following && follow && (
+              <div className={`follow-status follow-status--${follow.state}`}>
+                <span>
+                  {follow.state === "following"
+                    ? `● Siguiendo a #${follow.target_id}`
+                    : `Buscando a #${follow.target_id}...`}
+                </span>
+                <button className="btn btn--small" onClick={releaseFollow} title="Esc">
+                  Soltar
+                </button>
+              </div>
+            )}
+            {!following && trackerReady && camera.ptz_enabled && (
+              <p className="small follow-hint">
+                {follow?.reason ? `Se dejó de seguir: ${follow.reason}. ` : ""}
+                Toca a una persona en el video para que la cámara la siga.
+              </p>
+            )}
+            {!camera.ptz_enabled && (
+              <p className="muted small">
+                Esta cámara no tiene el PTZ habilitado: se ve quién detecta, pero no puede seguir.
+              </p>
+            )}
+            {followError && (
+              <p className="small tracker-status tracker-status--error">⚠ {followError}</p>
+            )}
+
+            {camera.ptz_enabled && (
+              <label className="field">
+                Si se pierde de vista
+                <select
+                  value={fallbackPreset ?? ""}
+                  onChange={(e) =>
+                    setLostPreset(e.target.value === "" ? null : Number(e.target.value))
+                  }
+                >
+                  <option value="">Quedarse quieta</option>
+                  {presets.map((p) => (
+                    <option key={p.id} value={p.preset_number}>
+                      Ir a «{p.name}»
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <p className="muted small">
-              Detecta personas y objetos.
-              {camera.tracking_enabled
-                ? " Auto-tracking activo: la cámara seguirá al sujeto."
-                : " La cámara no se moverá sola: activa el auto-tracking de esta cámara en Configuración."}
+              Si alguien se cruza, espera unos segundos a que reaparezca. El joystick,
+              «Ir a inicio» y los presets devuelven el control manual; el zoom no.
             </p>
           </section>
 

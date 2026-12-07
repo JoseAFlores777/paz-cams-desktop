@@ -1,22 +1,12 @@
 import { useNavigate } from "react-router-dom";
 import type { Camera } from "../types";
 import { useCameraTrackerState } from "../hooks/useTrackerEvents";
+import { labelEs } from "../lib/labels";
 import { WebRtcPlayer } from "./WebRtcPlayer";
 
 interface Props {
   camera: Camera;
 }
-
-const labelEs: Record<string, string> = {
-  person: "PERSONA",
-  car: "AUTO",
-  motorcycle: "MOTO",
-  bicycle: "BICI",
-  dog: "PERRO",
-  cat: "GATO",
-  backpack: "MOCHILA",
-  handbag: "BOLSO",
-};
 
 export function CameraTile({ camera }: Props) {
   const navigate = useNavigate();

@@ -59,9 +59,10 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": ["sidecar/tracker", "sidecar/go2rtc"],
+    "externalBin": ["sidecar/go2rtc"],
     "resources": {
-      "sidecar/yolov8n.pt": "yolov8n.pt"
+      "sidecar/yolov8n.pt": "yolov8n.pt",
+      "sidecar/tracker-dist": "detector"
     },
     "category": "Utility",
     "shortDescription": "Gestión de cámaras PTZOptics",

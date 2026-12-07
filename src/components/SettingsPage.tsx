@@ -71,7 +71,6 @@ export function SettingsPage() {
             <th>Ubicación</th>
             <th>IP</th>
             <th>PTZ</th>
-            <th>IA</th>
             <th></th>
           </tr>
         </thead>
@@ -83,7 +82,6 @@ export function SettingsPage() {
               <td>{cam.location}</td>
               <td>{cam.ip_address}</td>
               <td>{cam.ptz_enabled ? "✓" : "—"}</td>
-              <td>{cam.tracking_enabled ? "✓" : "—"}</td>
               <td className="actions">
                 <button className="btn btn--small" onClick={() => setEditing({ ...cam })}>✎</button>
                 <button className="btn btn--small btn--danger" onClick={() => remove(cam)}>🗑</button>
@@ -92,7 +90,7 @@ export function SettingsPage() {
           ))}
           {cameras.length === 0 && (
             <tr>
-              <td colSpan={7} className="page__empty">
+              <td colSpan={6} className="page__empty">
                 No hay cámaras. Agrega la primera o búscalas en la red.
               </td>
             </tr>
@@ -193,16 +191,6 @@ export function SettingsPage() {
                   onChange={(e) => setEditing({ ...editing, ptz_enabled: e.target.checked })}
                 />
                 <span>PTZ habilitado</span>
-              </label>
-              <label className="check">
-                <input
-                  type="checkbox"
-                  checked={editing.tracking_enabled}
-                  onChange={(e) =>
-                    setEditing({ ...editing, tracking_enabled: e.target.checked })
-                  }
-                />
-                <span>Auto-tracking IA</span>
               </label>
             </div>
             <div className="modal__actions">

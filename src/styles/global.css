@@ -206,23 +206,6 @@ code {
   overflow: hidden;
   aspect-ratio: 16 / 9;
 }
-.detail__bbox {
-  position: absolute;
-  border: 2px solid #22d3ee;
-  background: rgba(34, 211, 238, 0.1);
-  border-radius: 2px;
-}
-.detail__bbox span {
-  position: absolute;
-  top: -22px;
-  left: 0;
-  background: #22d3ee;
-  color: #001;
-  padding: 1px 6px;
-  border-radius: 3px;
-  font-size: 11px;
-  font-weight: 700;
-}
 .detail__video .placeholder {
   position: absolute;
   inset: 0;
@@ -522,4 +505,78 @@ video {
 .input--inline:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+/* ========== SEGUIR CON UN CLIC ========== */
+.track-box {
+  position: absolute;
+  padding: 0;
+  margin: 0;
+  border: 2px solid rgba(34, 211, 238, 0.7);
+  background: rgba(34, 211, 238, 0.05);
+  border-radius: 3px;
+  cursor: pointer;
+  font: inherit;
+}
+.track-box:hover,
+.track-box:focus-visible {
+  border-color: #22d3ee;
+  background: rgba(34, 211, 238, 0.18);
+  outline: none;
+}
+.track-box:disabled { cursor: default; }
+.track-box__tag {
+  position: absolute;
+  top: -20px;
+  left: -2px;
+  background: #22d3ee;
+  color: #001;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  pointer-events: none;
+}
+/* Caja pegada al borde superior: la etiqueta va por dentro para que se vea. */
+.track-box--tag-inside .track-box__tag { top: 0; left: 0; }
+.track-box--followed {
+  border: 3px solid #facc15;
+  background: rgba(250, 204, 21, 0.1);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6);
+}
+.track-box--followed:hover,
+.track-box--followed:focus-visible {
+  border-color: #fde047;
+  background: rgba(250, 204, 21, 0.18);
+}
+.track-box--followed .track-box__tag { background: #facc15; }
+
+.follow-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.follow-status--following { color: #facc15; }
+.follow-status--searching { color: #fb923c; }
+.follow-hint { margin: 10px 0 0; color: #9ca3af; }
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 12px;
+  font-size: 12px;
+  color: #9ca3af;
+}
+.field select {
+  background: #161b22;
+  color: #e6edf3;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 13px;
 }
