@@ -4,9 +4,13 @@
 //! Flujo:
 //!   1. Al arrancar la app, escribimos un go2rtc.yaml con todas las cámaras activas.
 //!   2. Lanzamos el binario sidecar `go2rtc -config <path>`.
-//!   3. go2rtc expone su API HTTP en localhost:1984 y WebRTC en 8555.
-//!   4. El frontend abre un WebRTC PeerConnection contra
-//!      http://localhost:1984/api/webrtc?src=<slug>
+//!   3. go2rtc expone su API HTTP en 127.0.0.1:1984 y WebRTC en el puerto 8555.
+//!      La API escucha solo en esta máquina: no pide contraseña y muestra las
+//!      URLs RTSP con las credenciales de las cámaras.
+//!   4. El frontend crea el RTCPeerConnection y le pasa el offer SDP a Rust
+//!      (`webrtc_offer`), que lo manda a /api/webrtc?src=<slug> y devuelve el
+//!      answer. El WebView no habla con la API de go2rtc: go2rtc no manda
+//!      cabeceras CORS y el navegador bloquearía la petición.
 //!
 //! Cuando agregamos/editamos cámaras en runtime, llamamos a la API de go2rtc
 //! para actualizar streams sin reiniciar (PUT /api/streams).
@@ -157,24 +161,7 @@ impl Go2rtcManager {
     }
 
     fn write_config(&self, cameras: &[Camera]) -> Result<()> {
-        let mut yaml = String::from(
-            "# Generado automáticamente por Paz Cams. NO EDITAR MANUALMENTE.\n\
-             api:\n  listen: \":1984\"\n\n\
-             webrtc:\n  listen: \":8555\"\n  candidates:\n    - 127.0.0.1:8555\n\n\
-             rtsp:\n  listen: \":8554\"\n\n\
-             log:\n  level: info\n\n\
-             streams:\n",
-        );
-        for cam in cameras.iter().filter(|c| c.active) {
-            let rtsp = build_rtsp_url(cam);
-            // Doble-quote y escape para YAML
-            yaml.push_str(&format!(
-                "  {}: \"{}\"\n",
-                cam.slug,
-                rtsp.replace('"', "\\\"")
-            ));
-        }
-
+        let yaml = build_config(cameras);
         if let Some(parent) = self.config_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
@@ -183,6 +170,67 @@ impl Go2rtcManager {
         log::info!("go2rtc config escrita en {:?}", self.config_path);
         Ok(())
     }
+}
+
+/// YAML de go2rtc. La API y el RTSP van atados a 127.0.0.1: la app es su
+/// único cliente (el tracker lee el RTSP directo de la cámara), y abiertos a
+/// la red dejarían a cualquiera ver las credenciales RTSP y cambiar streams.
+/// El puerto WebRTC sí escucha en todas las interfaces: el WebView no ofrece
+/// candidatos ICE de loopback y con 127.0.0.1 el video no conecta. Ese puerto
+/// solo atiende sesiones negociadas antes por la API, que sigue cerrada.
+/// `ice_servers: []` quita el STUN de Google que go2rtc usa por defecto: en
+/// LAN no hace falta, retrasaba cada answer ~5 s y metía la IP pública en el SDP.
+fn build_config(cameras: &[Camera]) -> String {
+    let mut yaml = String::from(
+        "# Generado automáticamente por Paz Cams. NO EDITAR MANUALMENTE.\n\
+         api:\n  listen: \"127.0.0.1:1984\"\n\n\
+         webrtc:\n  listen: \":8555\"\n  candidates:\n    - 127.0.0.1:8555\n  ice_servers: []\n\n\
+         rtsp:\n  listen: \"127.0.0.1:8554\"\n\n\
+         log:\n  level: info\n\n\
+         streams:\n",
+    );
+    for cam in cameras.iter().filter(|c| c.active) {
+        let rtsp = build_rtsp_url(cam);
+        // Doble-quote y escape para YAML
+        yaml.push_str(&format!(
+            "  {}: \"{}\"\n",
+            cam.slug,
+            rtsp.replace('"', "\\\"")
+        ));
+    }
+    yaml
+}
+
+/// Un SDP normal de navegador mide entre 2 y 6 KB.
+const MAX_SDP_BYTES: usize = 64 * 1024;
+
+/// Negocia WebRTC (WHEP) con go2rtc en nombre del WebView: manda el offer SDP
+/// y devuelve el answer.
+pub async fn webrtc_offer(slug: &str, offer_sdp: &str) -> Result<String> {
+    webrtc_offer_at(GO2RTC_API_BASE, slug, offer_sdp).await
+}
+
+async fn webrtc_offer_at(base: &str, slug: &str, offer_sdp: &str) -> Result<String> {
+    if offer_sdp.trim().is_empty() {
+        anyhow::bail!("El offer SDP llegó vacío");
+    }
+    if offer_sdp.len() > MAX_SDP_BYTES {
+        anyhow::bail!("El offer SDP es demasiado grande ({} bytes)", offer_sdp.len());
+    }
+    let url = format!("{}/api/webrtc?src={}", base, urlencoding(slug));
+    let resp = reqwest_lite::Client::new()
+        .post(&url, "application/sdp", offer_sdp)
+        .await
+        .context("go2rtc no respondió al offer WebRTC")?;
+    if !(200..300).contains(&resp.status) {
+        anyhow::bail!(
+            "go2rtc devolvió {} para {}: {}",
+            resp.status,
+            slug,
+            resp.body.trim()
+        );
+    }
+    Ok(resp.body)
 }
 
 fn build_rtsp_url(cam: &Camera) -> String {
@@ -209,11 +257,21 @@ fn urlencoding(s: &str) -> String {
 
 /// Cliente HTTP minimal para no agregar reqwest entera.
 mod reqwest_lite {
-    use anyhow::{anyhow, Result};
+    use anyhow::{anyhow, bail, Context, Result};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
+    /// go2rtc corre en esta misma máquina y responde en milisegundos. Con STUN
+    /// activado tardaba ~5 s por answer, así que el margen queda por encima.
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
     pub struct Client;
+
+    pub struct Response {
+        pub status: u16,
+        pub body: String,
+    }
 
     impl Client {
         pub fn new() -> Self {
@@ -221,41 +279,121 @@ mod reqwest_lite {
         }
 
         pub async fn put(&self, url: &str) -> Result<()> {
-            self.request("PUT", url, true).await.map(|_| ())
+            self.request("PUT", url, None).await.map(|_| ())
         }
 
         pub async fn delete(&self, url: &str) -> Result<()> {
-            self.request("DELETE", url, true).await.map(|_| ())
+            self.request("DELETE", url, None).await.map(|_| ())
         }
 
         pub async fn get(&self, url: &str) -> Result<String> {
-            let raw = self.request("GET", url, false).await?;
-            // Extraer el body después del \r\n\r\n
-            if let Some(idx) = raw.find("\r\n\r\n") {
-                Ok(raw[idx + 4..].to_string())
-            } else {
-                Ok(String::new())
+            Ok(self.request("GET", url, None).await?.body)
+        }
+
+        pub async fn post(&self, url: &str, content_type: &str, body: &str) -> Result<Response> {
+            self.request("POST", url, Some((content_type, body))).await
+        }
+
+        async fn request(
+            &self,
+            method: &str,
+            url: &str,
+            body: Option<(&str, &str)>,
+        ) -> Result<Response> {
+            tokio::time::timeout(TIMEOUT, send(method, url, body))
+                .await
+                .map_err(|_| anyhow!("{} {} no respondió en {:?}", method, url, TIMEOUT))?
+        }
+    }
+
+    async fn send(method: &str, url: &str, body: Option<(&str, &str)>) -> Result<Response> {
+        let parsed = parse_url(url)?;
+        let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
+        let mut req = format!(
+            "{} {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n",
+            method, parsed.path, parsed.host, parsed.port
+        );
+        match body {
+            Some((content_type, body)) => {
+                req.push_str(&format!(
+                    "Content-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
+                    content_type,
+                    body.len(),
+                    body
+                ));
+            }
+            None if method == "GET" => req.push_str("\r\n"),
+            None => req.push_str("Content-Length: 0\r\n\r\n"),
+        }
+        stream.write_all(req.as_bytes()).await?;
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await?;
+        parse_response(&buf)
+    }
+
+    /// Separa estado y cuerpo. Go (go2rtc) responde con `Transfer-Encoding:
+    /// chunked` cuando el cuerpo pasa de ~2 KB, así que hay que decodificarlo.
+    pub fn parse_response(raw: &[u8]) -> Result<Response> {
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| anyhow!("Respuesta HTTP incompleta"))?;
+        let head = String::from_utf8_lossy(&raw[..split]);
+        let rest = &raw[split + 4..];
+        let mut lines = head.lines();
+        let status_line = lines.next().unwrap_or_default();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| anyhow!("Línea de estado HTTP inválida: {}", status_line))?;
+
+        let mut chunked = false;
+        let mut length = None;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("transfer-encoding") {
+                    chunked = value.to_ascii_lowercase().contains("chunked");
+                } else if name.eq_ignore_ascii_case("content-length") {
+                    length = value.parse::<usize>().ok();
+                }
             }
         }
 
-        async fn request(&self, method: &str, url: &str, body_empty: bool) -> Result<String> {
-            let parsed = parse_url(url)?;
-            let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
-            let req = if body_empty {
-                format!(
-                    "{} {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    method, parsed.path, parsed.host, parsed.port
-                )
-            } else {
-                format!(
-                    "{} {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
-                    method, parsed.path, parsed.host, parsed.port
-                )
-            };
-            stream.write_all(req.as_bytes()).await?;
-            let mut buf = Vec::new();
-            stream.read_to_end(&mut buf).await?;
-            Ok(String::from_utf8_lossy(&buf).into_owned())
+        let body = if chunked {
+            decode_chunked(rest)?
+        } else if let Some(n) = length {
+            rest[..n.min(rest.len())].to_vec()
+        } else {
+            rest.to_vec()
+        };
+        Ok(Response {
+            status,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        })
+    }
+
+    fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let line_end = data
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .ok_or_else(|| anyhow!("Chunk HTTP sin fin de línea"))?;
+            let size_line = String::from_utf8_lossy(&data[..line_end]);
+            let size_hex = size_line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_hex, 16)
+                .with_context(|| format!("Tamaño de chunk inválido: {}", size_hex))?;
+            data = &data[line_end + 2..];
+            if size == 0 {
+                return Ok(out);
+            }
+            if data.len() < size {
+                bail!("Chunk HTTP truncado");
+            }
+            out.extend_from_slice(&data[..size]);
+            data = data[size..].strip_prefix(b"\r\n").unwrap_or(&data[size..]);
         }
     }
 
@@ -277,5 +415,131 @@ mod reqwest_lite {
             port,
             path: format!("/{}", path),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn camara(slug: &str, activa: bool) -> Camera {
+        Camera {
+            id: slug.to_string(),
+            slug: slug.to_string(),
+            name: slug.to_string(),
+            location: "Prueba".to_string(),
+            ip_address: "192.168.0.19".to_string(),
+            rtsp_port: 554,
+            visca_port: 1259,
+            rtsp_path: "/1".to_string(),
+            rtsp_user: Some("admin".to_string()),
+            rtsp_password: Some("secreta".to_string()),
+            ptz_enabled: true,
+            tracking_enabled: false,
+            active: activa,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    /// Servidor HTTP de una sola petición: responde `respuesta` y devuelve la
+    /// petición que recibió, para revisarla en el test.
+    async fn servidor_falso(respuesta: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            sock.write_all(respuesta.as_bytes()).await.unwrap();
+            sock.shutdown().await.ok();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn la_api_y_el_rtsp_escuchan_solo_en_esta_maquina() {
+        let yaml = build_config(&[camara("altar", true), camara("vieja", false)]);
+        assert!(yaml.contains("api:\n  listen: \"127.0.0.1:1984\""));
+        assert!(yaml.contains("rtsp:\n  listen: \"127.0.0.1:8554\""));
+        // WebRTC es el único abierto (ver build_config).
+        assert!(yaml.contains("webrtc:\n  listen: \":8555\""));
+        assert!(yaml.contains("  ice_servers: []\n"), "sin STUN externo");
+        assert_eq!(yaml.matches("listen: \":").count(), 1, "solo WebRTC puede abrirse a la red");
+        assert!(yaml.contains("  altar: \"rtsp://admin:secreta@192.168.0.19:554/1\"\n"));
+        assert!(!yaml.contains("vieja"), "las cámaras inactivas no van en la config");
+    }
+
+    #[tokio::test]
+    async fn el_offer_webrtc_manda_el_sdp_y_devuelve_el_answer() {
+        let (base, servidor) = servidor_falso(
+            "HTTP/1.1 201 Created\r\nContent-Type: application/sdp\r\nContent-Length: 9\r\n\r\nv=answer\n",
+        )
+        .await;
+        let answer = webrtc_offer_at(&base, "cam 1", "v=0\r\noffer").await.unwrap();
+        assert_eq!(answer, "v=answer\n");
+
+        let peticion = servidor.await.unwrap();
+        assert!(peticion.starts_with("POST /api/webrtc?src=cam%201 HTTP/1.1\r\n"));
+        assert!(peticion.contains("Content-Type: application/sdp\r\n"));
+        assert!(peticion.contains("Content-Length: 10\r\n"));
+        assert!(peticion.ends_with("\r\n\r\nv=0\r\noffer"));
+    }
+
+    #[tokio::test]
+    async fn el_offer_webrtc_falla_si_go2rtc_responde_error() {
+        let (base, _servidor) =
+            servidor_falso("HTTP/1.1 404 Not Found\r\nContent-Length: 16\r\n\r\nstream not found")
+                .await;
+        let err = webrtc_offer_at(&base, "nada", "v=0").await.unwrap_err();
+        assert!(err.to_string().contains("404"), "{}", err);
+        assert!(err.to_string().contains("stream not found"), "{}", err);
+    }
+
+    #[tokio::test]
+    async fn el_offer_webrtc_rechaza_sdp_vacio_o_enorme() {
+        // Puerto 9 (discard): si llegara a conectarse, el test fallaría por otro motivo.
+        let base = "http://127.0.0.1:9";
+        assert!(webrtc_offer_at(base, "cam", "  \r\n").await.is_err());
+        let enorme = "a".repeat(MAX_SDP_BYTES + 1);
+        let err = webrtc_offer_at(base, "cam", &enorme).await.unwrap_err();
+        assert!(err.to_string().contains("demasiado grande"), "{}", err);
+    }
+
+    #[test]
+    fn respuesta_chunked_se_decodifica() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3;ext=1\r\n:1}\r\n0\r\n\r\n";
+        let resp = reqwest_lite::parse_response(raw).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, "{\"a\":1}");
+    }
+
+    #[test]
+    fn respuesta_con_y_sin_content_length() {
+        let con = reqwest_lite::parse_response(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nokEXTRA").unwrap();
+        assert_eq!((con.status, con.body.as_str()), (201, "ok"));
+        let sin = reqwest_lite::parse_response(b"HTTP/1.0 200 OK\r\n\r\nhasta el cierre").unwrap();
+        assert_eq!((sin.status, sin.body.as_str()), (200, "hasta el cierre"));
+        assert!(reqwest_lite::parse_response(b"basura sin cabeceras").is_err());
     }
 }

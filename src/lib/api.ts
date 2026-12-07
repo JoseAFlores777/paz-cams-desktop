@@ -74,8 +74,8 @@ export const api = {
 
   // Streams
   reloadStreams: () => invoke<void>("reload_streams"),
-  webrtcUrl: (slug: string) => invoke<string>("webrtc_url", { slug }),
-  webrtcApiBase: () => invoke<string>("webrtc_api_base"),
+  webrtcOffer: (slug: string, sdp: string) =>
+    invoke<string>("webrtc_offer", { slug, sdp }),
 
   // Discovery
   discoverCameras: () => invoke<DiscoveredCamera[]>("discover_cameras"),

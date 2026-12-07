@@ -38,12 +38,12 @@ Antes de `tauri:dev` por primera vez tienen que existir AMBOS sidecars con nombr
 
 ```
 React (WebView)  ──IPC──>  Rust (Tauri host)  ──spawn──>  go2rtc + tracker.py
-     │                        │                              │
-     └──── WebRTC WHEP ───────┘                              │
-              ▲                                              │
-              │                                              │
-        localhost:1984                                  RTSP + stdout JSON
-              │
+     ▲                        │                              │
+     │                        └─ offer/answer SDP ──> API go2rtc 127.0.0.1:1984
+     │                                                       │
+     └──── video WebRTC (puerto 8555) ─────── go2rtc         │
+                                                        RTSP + stdout JSON
+                                                             │
         Cámaras PTZOptics  <── VISCA UDP/1259 ──  Rust
 ```
 
@@ -55,7 +55,7 @@ React (WebView)  ──IPC──>  Rust (Tauri host)  ──spawn──>  go2rtc
 - **`visca.rs`** + **`visca_client.rs`**: builders puros de bytes VISCA y cliente UDP async. Los tests en `visca.rs` validan cada comando byte-por-byte contra la spec oficial de PTZOptics — **si tocas estos bytes, los tests son tu contrato con el hardware**. PTZOptics usa siempre camera ID `0x81`. Pan speed clamp 1-24, tilt 1-20.
 - **`tracker.rs`**: gestor del sidecar Python. Por cámara con tracking activo lanza un proceso, parsea su stdout línea-por-línea como `TrackerMessage` (enum `serde(tag="type")`), y publica cada mensaje en (1) un `broadcast::Sender` interno, (2) `app.emit("tracker-event", ...)` para la UI, y (3) persistencia en SQLite si es `Detection`.
 - **`autotrack.rs`**: consume `TrackOffset` del bus, aplica zona muerta del 10%, rate-limit de 120 ms por cámara, calcula dirección dominante (ej. `UpRight`) y velocidad proporcional al offset, manda VISCA `pan_tilt`. Cuando vuelve a la zona muerta manda `pan_tilt_stop`.
-- **`go2rtc.rs`**: spawnea el sidecar `go2rtc` con un YAML que generamos a partir de la lista de cámaras activas. En ediciones de cámaras se llama `reload()` que (a) reescribe el YAML y (b) hace PUT/DELETE a la API HTTP de go2rtc en `127.0.0.1:1984` para sincronizar streams sin reiniciar el proceso. Hay un cliente HTTP minimal hand-rolled en el módulo `reqwest_lite` — no agregues `reqwest` entera salvo necesidad real.
+- **`go2rtc.rs`**: spawnea el sidecar `go2rtc` con un YAML que generamos a partir de la lista de cámaras activas. En ediciones de cámaras se llama `reload()` que (a) reescribe el YAML y (b) hace PUT/DELETE a la API HTTP de go2rtc en `127.0.0.1:1984` para sincronizar streams sin reiniciar el proceso. También negocia el WebRTC del frontend (`webrtc_offer`): recibe el offer SDP por IPC, lo manda a `/api/webrtc` y devuelve el answer, porque go2rtc no manda cabeceras CORS y el WebView no puede llamarlo directo. La API y el RTSP de go2rtc van atados a `127.0.0.1` (lo cubre un test): la API no pide contraseña y expone las credenciales RTSP. WebRTC (8555) sí escucha en todas las interfaces: con `127.0.0.1` el WebView no conecta, porque no ofrece candidatos ICE de loopback. Hay un cliente HTTP minimal hand-rolled en el módulo `reqwest_lite` — no agregues `reqwest` entera salvo necesidad real.
 
 **Bus de eventos del tracker**: `tokio::sync::broadcast` con capacidad 256. Si un consumer se atrasa Tauri loggea `Lagged(n)` pero no aborta. Cualquier consumidor nuevo debe usar `tracker.subscribe()` en `lib.rs::run` setup.
 
@@ -64,7 +64,7 @@ React (WebView)  ──IPC──>  Rust (Tauri host)  ──spawn──>  go2rtc
 - **Router** en `App.tsx`: `/live` (grid), `/cameras/:id` (joystick + presets + tracker), `/events` (timeline), `/settings` (CRUD).
 - **`lib/api.ts`** es el wrapper tipado de `invoke()`. Cuidado con los nombres de parámetros: Tauri serializa en camelCase por default, pero comandos que reciben un struct (ej. `ptz_move(args: MoveArgs)`, `save_preset(args: SavePresetArgs)`, `create_camera(camera: Camera)`) requieren envolver el payload en `{ args: {...} }` o `{ camera: {...} }`. El resto pasa keys camelCase plano (`{ cameraId: ... }`). Si agregas comando, sigue ese patrón o el build pasa pero el invoke falla en runtime.
 - **`types/index.ts`** espeja a mano los structs Rust. Si cambias campos en `Camera`/`CameraPreset`/`DetectionEvent`/`TrackerMessage` en Rust, sincroniza este archivo o el frontend leerá `undefined`.
-- **`WebRtcPlayer.tsx`**: cliente WHEP contra go2rtc. Usa `iceServers: []` a propósito (LAN sin NAT). Reintenta con backoff exponencial hasta 30s.
+- **`WebRtcPlayer.tsx`**: cliente WHEP contra go2rtc; la negociación pasa por `api.webrtcOffer` (Rust), no por `fetch`, y la CSP no permite conectarse a go2rtc desde la interfaz. Usa `iceServers: []` a propósito (LAN sin NAT). Reintenta con backoff exponencial hasta 30s.
 - **`useTrackerEvents.ts`** suscribe a Tauri events `"tracker-event"` (emitidos desde `tracker.rs`).
 
 ### Sidecar Python (`src-tauri/sidecar/tracker/tracker.py`)

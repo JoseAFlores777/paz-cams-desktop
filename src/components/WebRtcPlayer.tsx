@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { api } from "../lib/api";
 
 interface Props {
   slug: string;
@@ -8,16 +8,13 @@ interface Props {
 }
 
 /**
- * Reproductor WebRTC directo contra go2rtc local.
+ * Reproductor WebRTC contra el go2rtc local, negociado por WHEP.
  *
- * go2rtc expone dos protocolos WebRTC:
- *   - WHEP (HTTP POST con SDP, RFC compatible)
- *   - WebSocket en /api/ws
- *
- * Usamos WHEP por simplicidad. La negociación es:
  *   1. Frontend crea RTCPeerConnection y un offer SDP.
- *   2. POST el offer a /api/webrtc?src=<slug>
- *   3. go2rtc responde con answer SDP.
+ *   2. Le pasa el offer a Rust (`webrtc_offer`), que hace el POST a
+ *      go2rtc en /api/webrtc?src=<slug>. No se hace fetch desde aquí:
+ *      go2rtc no manda cabeceras CORS y el WebView bloquearía la petición.
+ *   3. Rust devuelve el answer SDP de go2rtc.
  *   4. Conexión establecida → frames vía UDP, latencia 80-150ms en LAN.
  */
 export function WebRtcPlayer({ slug, muted = true, className }: Props) {
@@ -43,9 +40,6 @@ export function WebRtcPlayer({ slug, muted = true, className }: Props) {
     const connect = async () => {
       try {
         setStatus("connecting");
-
-        // Obtener URL del backend (consistente entre dev y prod)
-        const apiBase = await invoke<string>("webrtc_api_base");
 
         const pc = new RTCPeerConnection({
           // Sin STUN: estamos en LAN, no necesitamos NAT traversal.
@@ -102,19 +96,8 @@ export function WebRtcPlayer({ slug, muted = true, className }: Props) {
 
         if (cancelled) return;
 
-        // POST SDP offer a go2rtc → recibir answer
-        const url = `${apiBase}/api/webrtc?src=${encodeURIComponent(slug)}`;
-        const response = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/sdp" },
-          body: pc.localDescription?.sdp ?? "",
-        });
-
-        if (!response.ok) {
-          throw new Error(`go2rtc devolvió ${response.status}`);
-        }
-
-        const answerSdp = await response.text();
+        // Rust manda el offer a go2rtc y devuelve el answer
+        const answerSdp = await api.webrtcOffer(slug, pc.localDescription?.sdp ?? "");
         if (cancelled) return;
 
         await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });

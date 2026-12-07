@@ -242,14 +242,11 @@ pub async fn reload_streams(
     go2rtc.reload(&cams).await.map_err(err)
 }
 
+/// Recibe el offer SDP del WebView y devuelve el answer de go2rtc. La
+/// negociación pasa por aquí porque go2rtc no manda cabeceras CORS.
 #[tauri::command]
-pub fn webrtc_url(slug: String) -> String {
-    format!("{}/api/webrtc?src={}", crate::go2rtc::GO2RTC_API_BASE, slug)
-}
-
-#[tauri::command]
-pub fn webrtc_api_base() -> String {
-    crate::go2rtc::GO2RTC_API_BASE.to_string()
+pub async fn webrtc_offer(slug: String, sdp: String) -> Result<String, String> {
+    crate::go2rtc::webrtc_offer(&slug, &sdp).await.map_err(err)
 }
 
 // ---------- Events ----------

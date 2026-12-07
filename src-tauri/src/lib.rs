@@ -122,8 +122,7 @@ pub fn run() {
             commands::stop_tracker,
             commands::is_tracker_running,
             commands::reload_streams,
-            commands::webrtc_url,
-            commands::webrtc_api_base,
+            commands::webrtc_offer,
             commands::list_events,
             commands::discover_cameras,
         ])

@@ -41,8 +41,8 @@ Todo corre **localmente** en una sola máquina conectada a la LAN de las cámara
 **Flujo de datos:**
 
 1. Las cámaras PTZOptics emiten RTSP en su red local.
-2. **go2rtc** consume el RTSP y lo expone como WebRTC en `localhost:1984`.
-3. El frontend React abre `RTCPeerConnection` directo a go2rtc → video con latencia 80-150 ms.
+2. **go2rtc** consume el RTSP y lo expone como WebRTC, solo en esta máquina (API en `127.0.0.1:1984`).
+3. El frontend React crea el `RTCPeerConnection` y el backend Rust negocia con go2rtc (offer/answer SDP) → video con latencia 80-150 ms.
 4. **Python sidecar** (uno por cámara con tracking) lee RTSP, corre YOLOv8 cada 2 frames, emite eventos JSON por stdout.
 5. El Rust backend persiste detecciones en SQLite, reenvía eventos al frontend (Tauri events) y aplica auto-tracking calculando la dirección que necesita la cámara para centrar al sujeto.
 6. Comandos VISCA salen del Rust por UDP/1259 directo a la cámara.
@@ -194,7 +194,7 @@ Si usas el Stream 2 para tracking, ajusta el `rtsp_path` a `/2` para esa cámara
 
 ## Optimizaciones de latencia
 
-- **WebRTC sin STUN** en `WebRtcPlayer.tsx` (`iceServers: []`): no hay NAT en LAN.
+- **WebRTC sin STUN** en `WebRtcPlayer.tsx` (`iceServers: []`) y en go2rtc (`ice_servers: []`): no hay NAT en LAN, y con STUN go2rtc tardaba ~5 s en responder cada conexión.
 - **go2rtc usa UDP** para WebRTC, transporte directo cámara → app.
 - **VISCA por UDP** (no TCP): comandos PTZ fire-and-forget en ~50ms.
 - **Frame skip 2** en YOLO: detecta cada 2 frames, libera CPU para video.
@@ -214,7 +214,7 @@ Si usas el Stream 2 para tracking, ajusta el `rtsp_path` a `/2` para esa cámara
 
 **El video no carga / "Sin señal"**:
 - Verifica que la cámara responde: `ffprobe rtsp://192.168.1.100:554/1`
-- Verifica que go2rtc está corriendo: abre `http://localhost:1984` en el navegador
+- Verifica que go2rtc está corriendo: abre `http://127.0.0.1:1984` en el navegador de la misma máquina (desde otra computadora no responde, a propósito)
 - En la web de la cámara, asegúrate que H.264 está activo (no H.265)
 
 **El joystick no mueve la cámara**:
