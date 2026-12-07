@@ -30,6 +30,11 @@ pub struct TrackObject {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// Colores de la ropa (histograma que suma 1, ver `look_of` en
+    /// tracker.py), para reconocer a alguien después de un cruce. No va a la
+    /// interfaz.
+    #[serde(default, skip_serializing)]
+    pub look: Option<Vec<f32>>,
 }
 
 /// Mensaje emitido por el detector (una línea JSON por mensaje).

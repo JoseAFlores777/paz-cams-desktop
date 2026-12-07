@@ -70,8 +70,30 @@ const LOST_AFTER: Duration = Duration::from_secs(4);
 /// Para aceptar un número nuevo como la misma persona: tan cerca de donde se
 /// le vio por última vez (distancia entre centros, en fracción del cuadro)...
 const REACQUIRE_DISTANCE: f32 = 0.25;
-/// ...y de tamaño parecido (alto de la caja, nueva / anterior).
+/// ...y de tamaño parecido (alto de la caja, nueva / anterior). La distancia
+/// se mide también desde donde estaría si siguió caminando (hasta
+/// `REACQUIRE_AHEAD` de camino).
 const REACQUIRE_SIZE_RATIO: (f32, f32) = (0.5, 2.0);
+const REACQUIRE_AHEAD: Duration = Duration::from_millis(1500);
+/// Ropa ("look": histograma de colores; el parecido va de 0 a 1). Desde
+/// `LOOK_SAME` se ve como la persona seguida; por debajo de `LOOK_DIFFERENT`,
+/// claramente no. Entre medio (dos trajes oscuros) la ropa no decide nada.
+const LOOK_SAME: f32 = 0.7;
+const LOOK_DIFFERENT: f32 = 0.5;
+/// Cuadros en que tiene que verse sola antes de confiar en su ropa.
+const LOOK_MIN_SAMPLES: u32 = 10;
+/// Cuánto de cada cuadro nuevo entra en lo aprendido de su ropa.
+const LOOK_LEARN: f32 = 0.1;
+/// Cuadros seguidos que otro número tiene que verse como ella para pasarse
+/// a ese número (~0.2 s).
+const LOOK_CONFIRM: u32 = 6;
+/// Por la ropa se acepta otro número hasta esta distancia de donde estaba
+/// (más que `REACQUIRE_DISTANCE`: puede reaparecer al otro lado de quien la
+/// tapó), no en cualquier parte del cuadro.
+const LOOK_DISTANCE: f32 = 0.5;
+/// Dos cajas se tapan si comparten más que esto del área de la más chica:
+/// mientras se cruzan, la ropa de una se mezcla con la de la otra.
+const OVERLAP: f32 = 0.15;
 /// Si el detector deja de mandar cuadros (stream caído), se actúa como si la
 /// persona hubiera desaparecido, para que la cámara no siga girando a ciegas.
 const STALE_FRAMES: Duration = Duration::from_millis(400);
@@ -135,11 +157,24 @@ const MAX_IMAGE_SPEED: f32 = 2.8;
 /// la cámara quieta, salvo que la persona ya esté lejos.
 const SETTLE: Duration = Duration::from_millis(600);
 const SETTLE_UNLESS_BEYOND: f32 = 0.3;
-/// Al volver al centro del cuadro guía, la cámara suele quedarse corta (por
-/// el margen de calibración). Quieta, la acerca de nuevo, despacio y siempre
-/// hacia el mismo lado, hasta que el punto quede a esta distancia de donde
-/// para al moverse.
-const RETURN_SLACK: f32 = 0.02;
+/// Cuando se mueve, deja el punto justo al centro del cuadro guía: a menos
+/// de esto (fracción del cuadro). Al parar suele quedarse corta (por el
+/// margen de calibración) o pasarse (si la persona se detuvo de golpe):
+/// quieta y con el video al día, lo acerca despacio, hacia el lado que haga
+/// falta, hasta `MAX_NUDGES` veces. En vertical se tolera más: la caja
+/// tiembla más en alto que en ancho.
+const CENTERED_X: f32 = 0.02;
+const CENTERED_Y: f32 = 0.04;
+const MAX_NUDGES: u8 = 4;
+/// Para eso no se mira un solo cuadro (la caja tiembla ~0.01) sino el
+/// promedio de los de los últimos 0.3 s con el eje ya quieto, al menos 4.
+/// Quieto: tomados `STILL_AFTER` después de parar (lo que tarda en frenar,
+/// y margen por si el video llega más tarde de lo calculado: con 0.2 s más
+/// de atraso, si no, tomaba por quieta la imagen todavía corriéndose).
+const CENTER_AVERAGE: Duration = Duration::from_millis(300);
+const CENTER_MIN_FRAMES: usize = 4;
+const STILL_AFTER: Duration = Duration::from_millis(300);
+const NUDGE_MARGIN: f32 = 1.2;
 /// La velocidad de la persona se estima con los cuadros de los últimos
 /// 0.6 s: con menos de 6 cuadros o 0.3 s, no se estima. Y también con los
 /// del último cuarto de segundo: si ahí va más lento (se está deteniendo),
@@ -201,7 +236,8 @@ pub enum Phase {
 /// Qué cambió en un paso, para avisarle a la interfaz.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    /// La persona volvió a verse con otro número.
+    /// La persona se sigue ahora con otro número: volvió a verse con uno
+    /// nuevo, o al cruzarse con alguien el detector les cambió los números.
     Reacquired { new_id: u32 },
     Searching,
     Found,
@@ -244,14 +280,68 @@ pub struct Follow {
     history: Vec<Effective>,
     /// Cuándo se detuvo cada eje (pan, tilt) por última vez.
     axis_stopped_at: [Option<Instant>; 2],
-    /// El eje está llevando el punto de vuelta al centro del cuadro guía, y
-    /// hacia qué lado gira para eso (positivo o no). Quieto, sigue
-    /// acercándolo hasta dejarlo cerca del centro.
-    returning: [Option<bool>; 2],
+    /// Cada eje (pan, tilt) que se movió y todavía no deja el punto justo al
+    /// centro del cuadro guía.
+    centering: [Option<Centering>; 2],
     /// Los últimos cuadros de la persona: (cuándo se tomó, dónde estaba el
     /// punto de mira en x, en y), para estimar hacia dónde camina.
     samples: Vec<(Instant, f32, f32)>,
     guide: Guide,
+    /// Su ropa, aprendida en los cuadros en que no se tapaba con nadie.
+    look: Option<Look>,
+    /// La ropa de los demás números la última vez que se vieron solos (y no
+    /// se veían como ella).
+    others_look: HashMap<u32, Vec<f32>>,
+    /// Otro número que se ve como ella, y en cuántos cuadros seguidos.
+    switch_to: Option<(u32, u32)>,
+    /// Cuándo se anotó en el log cuánto se parece cada uno a ella.
+    look_logged_at: Option<Instant>,
+}
+
+/// La ropa de alguien: promedio de los histogramas de sus cuadros.
+#[derive(Debug, Clone)]
+struct Look {
+    hist: Vec<f32>,
+    samples: u32,
+}
+
+impl Look {
+    fn learn(&mut self, new: &[f32]) {
+        if new.len() != self.hist.len() {
+            *self = Look { hist: new.to_vec(), samples: 1 };
+            return;
+        }
+        self.samples += 1;
+        // Al principio, el promedio de todos; después, de a poco.
+        let k = (1.0 / self.samples as f32).max(LOOK_LEARN);
+        for (h, n) in self.hist.iter_mut().zip(new) {
+            *h += k * (n - *h);
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.samples >= LOOK_MIN_SAMPLES
+    }
+}
+
+/// Cuánto se parecen dos histogramas de ropa (lo que comparten: 0 a 1).
+fn similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    a.iter().zip(b).map(|(x, y)| x.min(*y)).sum()
+}
+
+/// Si `o` no se tapa con nadie de su clase en el cuadro.
+fn alone(o: &TrackObject, objects: &[TrackObject]) -> bool {
+    objects.iter().all(|p| p.id == o.id || p.label != o.label || !overlap(o, p))
+}
+
+fn overlap(a: &TrackObject, b: &TrackObject) -> bool {
+    let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+    let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    let smaller = (a.w * a.h).min(b.w * b.h);
+    w > 0.0 && h > 0.0 && smaller > 0.0 && w * h / smaller > OVERLAP
 }
 
 /// Cuadro guía, en fracciones del cuadro: mientras el punto que se sigue
@@ -321,9 +411,15 @@ impl Follow {
             zoom: None,
             history: Vec::new(),
             axis_stopped_at: [None, None],
-            returning: [None, None],
+            // Al empezar la deja justo al centro, aunque ya esté dentro del
+            // cuadro guía.
+            centering: [Some(Centering::START); 2],
             samples: Vec::new(),
             guide: Guide::default(),
+            look: None,
+            others_look: HashMap::new(),
+            switch_to: None,
+            look_logged_at: None,
         })
     }
 
@@ -335,8 +431,14 @@ impl Follow {
     /// Cambia el cuadro guía (también a mitad de un seguimiento).
     pub fn set_guide(&mut self, guide: Guide) {
         self.guide = guide.clamped();
-        // Con el cuadro nuevo, cuenta solo si el punto queda fuera.
-        self.returning = [None, None];
+        // La lleva al centro del cuadro nuevo (también si cae dentro de él).
+        self.centering = [Some(Centering::START); 2];
+    }
+
+    /// Cambia adónde ir si se pierde de vista (también a mitad de un
+    /// seguimiento).
+    pub fn set_lost_preset(&mut self, preset: Option<u8>) {
+        self.lost_preset = preset;
     }
 
     pub fn target_id(&self) -> u32 {
@@ -357,14 +459,37 @@ impl Follow {
         let mut step = Step::default();
 
         let mut target = objects.iter().find(|o| o.id == self.target_id);
-        if target.is_none() {
-            if let Some(new) = self.reacquire(objects) {
-                self.target_id = new.id;
-                step.change = Some(Change::Reacquired { new_id: new.id });
-                target = Some(new);
-                // Puede ser otra persona: su velocidad se estima de cero.
-                self.samples.clear();
+        let new = match target {
+            Some(t) => self.swapped(objects, t),
+            None => self.reacquire(objects, now),
+        };
+        if let Some(new) = new {
+            let by_look = matches!(self.switch_to, Some((id, _)) if id == new.id);
+            let model = self.look.as_ref().filter(|l| l.ready());
+            let like = |o: &TrackObject| match (model, o.look.as_deref()) {
+                (Some(m), Some(l)) => format!("{:.2}", similarity(l, &m.hist)),
+                _ => "?".to_string(),
+            };
+            log::debug!(
+                "#{} → #{} ({}; ropa: el nuevo {}, el de antes {})",
+                self.target_id,
+                new.id,
+                if by_look { "se ve como ella" } else { "cerca de donde estaba" },
+                like(new),
+                target.map_or("no está".to_string(), like),
+            );
+            // Si les intercambiaron los números, el de antes es ahora de la
+            // otra persona. Si solo dejó de verse, puede volver a ser ella.
+            if target.is_some() {
+                self.others.insert(self.target_id);
             }
+            self.others.remove(&new.id);
+            self.target_id = new.id;
+            self.switch_to = None;
+            step.change = Some(Change::Reacquired { new_id: new.id });
+            target = Some(new);
+            // Su velocidad se estima de cero.
+            self.samples.clear();
         }
 
         let Some(target) = target else {
@@ -377,6 +502,8 @@ impl Follow {
         self.add_sample(now);
         self.others
             .extend(objects.iter().map(|o| o.id).filter(|id| *id != self.target_id));
+        self.learn_looks(objects);
+        self.log_looks(objects, now);
         if self.phase == Phase::Searching {
             self.phase = Phase::Following;
             if step.change.is_none() {
@@ -424,31 +551,166 @@ impl Follow {
         }
     }
 
-    /// Un número que no se vio junto a la persona, de la misma clase, cerca
-    /// de donde estaba y de tamaño parecido. Si hay varios, el más cercano.
-    fn reacquire<'a>(&self, objects: &'a [TrackObject]) -> Option<&'a TrackObject> {
+    /// La persona dejó de verse con su número: otro número que sea ella.
+    /// - Uno que nunca se vio junto a ella, de la misma clase y tamaño
+    ///   parecido, cerca de donde se le vio por última vez o de hacia donde
+    ///   caminaba, y que no tenga ropa claramente distinta. Si hay varios, el
+    ///   más cercano.
+    /// - Si no, uno que se vea como ella varios cuadros seguidos, aunque sea
+    ///   el número de otra persona: al cruzarse, BoT-SORT a veces le pasa a
+    ///   ella el número de la otra.
+    fn reacquire<'a>(&mut self, objects: &'a [TrackObject], now: Instant) -> Option<&'a TrackObject> {
         let (lx, ly) = self.last_box.center();
-        objects
+        let (vx, vy) = self.person_velocity();
+        let ahead = now.saturating_duration_since(self.last_seen).min(REACQUIRE_AHEAD).as_secs_f32();
+        // En el cuadro: lo que caminó menos lo que giró la cámara (el
+        // cuadro de ahora la muestra como estaba FRAME_AGE antes).
+        let (kx, ky) = self.image_per_unit();
+        let shown = |t: Instant| t.checked_sub(FRAME_AGE).unwrap_or(t);
+        let (pan, tilt) = self.turned_between(shown(self.last_seen), shown(now));
+        let (px, py) = (lx + vx * ahead - kx * pan, ly + vy * ahead - ky * tilt);
+        let model = self.look.as_ref().filter(|l| l.ready()).map(|l| l.hist.clone());
+        let near = objects
             .iter()
             .filter(|o| o.label == self.label && !self.others.contains(&o.id))
             .filter(|o| {
                 let ratio = if self.last_box.h > 0.0 { o.h / self.last_box.h } else { 1.0 };
                 ratio >= REACQUIRE_SIZE_RATIO.0 && ratio <= REACQUIRE_SIZE_RATIO.1
             })
+            .filter(|o| match (&model, &o.look) {
+                (Some(m), Some(l)) => similarity(l, m) >= LOOK_DIFFERENT,
+                _ => true,
+            })
             .map(|o| {
                 let (cx, cy) = BBox::of(o).center();
-                (o, ((cx - lx).powi(2) + (cy - ly).powi(2)).sqrt())
+                let from_last = ((cx - lx).powi(2) + (cy - ly).powi(2)).sqrt();
+                let from_ahead = ((cx - px).powi(2) + (cy - py).powi(2)).sqrt();
+                (o, from_last.min(from_ahead))
             })
             .filter(|(_, d)| *d <= REACQUIRE_DISTANCE)
             .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(o, _)| o)
+            .map(|(o, _)| o);
+        if near.is_some() {
+            self.switch_to = None;
+            return near;
+        }
+        let candidate = self.look_match(objects, &[(lx, ly), (px, py)])?;
+        self.confirm(candidate)
+    }
+
+    /// Si el número que se sigue ya no es ella: al cruzarse con alguien,
+    /// BoT-SORT a veces les intercambia los números. Se nota en la ropa: con
+    /// los dos ya sin taparse, el número seguido no se ve como ella y otro sí,
+    /// varios cuadros seguidos. Devuelve ese otro.
+    fn swapped<'a>(&mut self, objects: &'a [TrackObject], target: &TrackObject) -> Option<&'a TrackObject> {
+        let model = self.look.as_ref().filter(|l| l.ready())?;
+        let unlike = target
+            .look
+            .as_deref()
+            .is_some_and(|l| alone(target, objects) && similarity(l, &model.hist) < LOOK_DIFFERENT);
+        if !unlike {
+            self.switch_to = None;
+            return None;
+        }
+        let candidate = self.look_match(objects, &[BBox::of(target).center()])?;
+        self.confirm(candidate)
+    }
+
+    /// El otro número que más se ve como ella, sin taparse con nadie y a no
+    /// más de `LOOK_DISTANCE` de alguno de los puntos `near`. Si ese número
+    /// era de alguien que estaba junto a ella, solo si ya no se ve como esa
+    /// persona (si no, son dos que se visten igual).
+    fn look_match<'a>(&mut self, objects: &'a [TrackObject], near: &[(f32, f32)]) -> Option<&'a TrackObject> {
+        let close = |o: &TrackObject| {
+            let (cx, cy) = BBox::of(o).center();
+            near.iter().any(|(x, y)| ((cx - x).powi(2) + (cy - y).powi(2)).sqrt() <= LOOK_DISTANCE)
+        };
+        let found = {
+            let model = &self.look.as_ref().filter(|l| l.ready())?.hist;
+            objects
+                .iter()
+                .filter(|o| o.id != self.target_id && o.label == self.label && alone(o, objects) && close(o))
+                .filter_map(|o| {
+                    let look = o.look.as_deref()?;
+                    let was_other = self.others.contains(&o.id);
+                    let changed = self
+                        .others_look
+                        .get(&o.id)
+                        .is_some_and(|old| similarity(look, old) < LOOK_DIFFERENT);
+                    (!was_other || changed).then(|| (o, similarity(look, model)))
+                })
+                .filter(|(_, s)| *s >= LOOK_SAME)
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(o, _)| o)
+        };
+        if found.is_none() {
+            self.switch_to = None;
+        }
+        found
+    }
+
+    /// Cuenta un cuadro más en que `candidate` se ve como ella; lo devuelve
+    /// cuando ya van `LOOK_CONFIRM` seguidos.
+    fn confirm<'a>(&mut self, candidate: &'a TrackObject) -> Option<&'a TrackObject> {
+        let count = match self.switch_to {
+            Some((id, n)) if id == candidate.id => n + 1,
+            _ => 1,
+        };
+        self.switch_to = Some((candidate.id, count));
+        (count >= LOOK_CONFIRM).then_some(candidate)
+    }
+
+    /// Aprende la ropa de cada uno con los cuadros en que no se tapa con
+    /// nadie: la de ella mientras siga viéndose como ella, y la de los demás
+    /// mientras no se vean como ella (así no se confunde cuál era cuál).
+    fn learn_looks(&mut self, objects: &[TrackObject]) {
+        for o in objects.iter().filter(|o| o.label == self.label && alone(o, objects)) {
+            let Some(look) = o.look.as_deref() else { continue };
+            if o.id == self.target_id {
+                match &mut self.look {
+                    None => self.look = Some(Look { hist: look.to_vec(), samples: 1 }),
+                    Some(l) if !l.ready() || similarity(look, &l.hist) >= LOOK_DIFFERENT => l.learn(look),
+                    Some(_) => {}
+                }
+            } else {
+                let like_her = self
+                    .look
+                    .as_ref()
+                    .is_some_and(|l| l.ready() && similarity(look, &l.hist) >= LOOK_SAME);
+                if !like_her {
+                    self.others_look.insert(o.id, look.to_vec());
+                }
+            }
+        }
+    }
+
+    /// Una vez por segundo, en el log de depuración, cuánto se parece la
+    /// ropa de cada uno a la de ella (con `*` los que se tapan con alguien):
+    /// para ajustar `LOOK_SAME` y `LOOK_DIFFERENT` con video real.
+    fn log_looks(&mut self, objects: &[TrackObject], now: Instant) {
+        if !log::log_enabled!(log::Level::Debug)
+            || self.look_logged_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+        {
+            return;
+        }
+        let Some(model) = self.look.as_ref().filter(|l| l.ready()) else { return };
+        let parts: Vec<String> = objects
+            .iter()
+            .filter(|o| o.label == self.label)
+            .filter_map(|o| {
+                let look = o.look.as_deref()?;
+                let mark = if alone(o, objects) { "" } else { "*" };
+                Some(format!("#{}{} {:.2}", o.id, mark, similarity(look, &model.hist)))
+            })
+            .collect();
+        log::debug!("Ropa parecida a #{}: {}", self.target_id, parts.join(", "));
+        self.look_logged_at = Some(now);
     }
 
     /// Hacia dónde mover la cámara para centrar a la persona, o `None` si ya
     /// está bien encuadrada (o hay que esperar a que el video se ponga al día).
     fn desired_motion(&mut self, now: Instant) -> Option<Motion> {
         let (ex, ey) = self.predicted_error(now);
-        let (fx, fy) = self.frame_error();
         let (vx, vy) = self.person_velocity();
         let (kx, ky) = self.image_per_unit();
         let (dead_x, dead_y) = (self.guide.w / 2.0, self.guide.h / 2.0);
@@ -461,6 +723,9 @@ impl Follow {
             }
             _ => (None, None),
         };
+        // Acercándose al centro, cuánto falta se cuenta por lo que giró.
+        let ex = moving_x.and(self.nudge_remaining(0, now)).unwrap_or(ex);
+        let ey = moving_y.and(self.nudge_remaining(1, now)).unwrap_or(ey);
         let horiz = self.axis(
             0,
             Axis {
@@ -468,10 +733,11 @@ impl Follow {
                 velocity: vx,
                 dead: dead_x,
                 stop: (dead_x / 2.0).min(STOP_X),
+                centered: (dead_x / 2.0).min(STOP_X).min(CENTERED_X),
+                rest_error: self.rest_error(0, now),
                 image_per_unit: kx,
                 max_speed: MAX_SPEED_PAN,
             },
-            fx,
             moving_x,
             now,
         );
@@ -482,10 +748,11 @@ impl Follow {
                 velocity: vy,
                 dead: dead_y,
                 stop: (dead_y / 2.0).min(STOP_Y),
+                centered: (dead_y / 2.0).min(STOP_Y).min(CENTERED_Y),
+                rest_error: self.rest_error(1, now),
                 image_per_unit: ky,
                 max_speed: MAX_SPEED_TILT,
             },
-            fy,
             moving_y,
             now,
         );
@@ -510,36 +777,59 @@ impl Follow {
         })
     }
 
-    /// Qué hacer con un eje, y si queda volviendo al centro del cuadro guía:
-    /// empieza a volver cuando arranca quieto; termina cuando, quieto y con
-    /// el video al día, el cuadro muestra el punto cerca del centro o del
-    /// otro lado. Lo que se estima que camina no cuenta para terminar: si el
-    /// video llega más tarde de lo calculado, al parar la imagen todavía se
-    /// corre y parece que la persona camina hacia el centro.
-    fn axis(
-        &mut self,
-        i: usize,
-        a: Axis,
-        frame_error: f32,
-        moving: Option<bool>,
-        now: Instant,
-    ) -> Option<(bool, u8)> {
+    /// Qué hacer con un eje, y si queda centrando: empieza cuando arranca
+    /// quieto (y al empezar a seguir o con un cuadro guía nuevo); termina cuando, quieto y con el video al día, el promedio de
+    /// los cuadros muestra el punto justo al centro, o tras `MAX_NUDGES`
+    /// acercamientos. Lo que se estima que camina no cuenta para terminar: si
+    /// el video llega más tarde de lo calculado, al parar la imagen todavía
+    /// se corre y parece que la persona camina.
+    fn axis(&mut self, i: usize, a: Axis, moving: Option<bool>, now: Instant) -> Option<(bool, u8)> {
         let settling = self.settling(i, now);
-        let command = axis_command(a, moving, self.returning[i], settling);
+        let centering = self.centering[i];
+        let command = axis_command(a, moving, centering, settling);
         if moving.is_none() {
-            match (command, self.returning[i]) {
-                (Some((positive, _)), _) => self.returning[i] = Some(positive),
-                (None, Some(positive))
-                    if !settling
-                        && (frame_error.abs() <= a.stop + RETURN_SLACK
-                            || (frame_error > 0.0) != positive) =>
-                {
-                    self.returning[i] = None;
+            let nudge = nudge_error(&a, centering, settling);
+            let centered = a.rest_error.is_some_and(|r| r.abs() <= a.centered);
+            self.centering[i] = match (command, centering, nudge) {
+                (Some(_), Some(c), Some(rest)) => {
+                    let eje = if i == 0 { "pan" } else { "tilt" };
+                    log::debug!("Acerca al centro ({eje}, vez {}): faltaba {rest:+.3}", c.nudges + 1);
+                    Some(Centering { nudges: c.nudges + 1, nudge: Some((now, rest)) })
                 }
-                _ => {}
-            }
+                (Some(_), ..) => Some(Centering { nudges: 0, nudge: None }),
+                (None, Some(c), _) if !settling && (centered || c.nudges >= MAX_NUDGES) => None,
+                (None, c, _) => c.map(|c| Centering { nudge: None, ..c }),
+            };
         }
         command
+    }
+
+    /// Durante un acercamiento al centro, cuánto le falta en un eje: lo que
+    /// faltaba al empezar menos lo que giró la cámara desde entonces (hasta
+    /// que pararía si se lo pidiera ahora). Con la mitad del margen de
+    /// calibración: con todo, paraba mucho antes; sin él, en una cámara que
+    /// corre la imagen más que la medida se pasaba y tenía que volver.
+    fn nudge_remaining(&self, axis: usize, now: Instant) -> Option<f32> {
+        let (started, rest) = self.centering[axis]?.nudge?;
+        let (pan, tilt) = self.turned_between(started, now + STOP_DELAY);
+        let k = NUDGE_MARGIN * image_per_unit(self.zoom.unwrap_or(FALLBACK_ZOOM));
+        Some(if axis == 0 { rest - k * pan } else { rest - k * TILT_IMAGE_RATIO * tilt })
+    }
+
+    /// Distancia del punto de mira al centro del cuadro guía en un eje, en
+    /// promedio en los cuadros de los últimos `CENTER_AVERAGE` tomados con
+    /// ese eje ya quieto. `None` si todavía no hay suficientes.
+    fn rest_error(&self, axis: usize, now: Instant) -> Option<f32> {
+        let from = now.checked_sub(FRAME_AGE + CENTER_AVERAGE)?;
+        let still = self.axis_stopped_at[axis].map(|t| t + STILL_AFTER);
+        let (gx, gy) = self.guide.center();
+        let values: Vec<f32> = self
+            .samples
+            .iter()
+            .filter(|(t, ..)| *t >= from && still.map_or(true, |s| *t >= s))
+            .map(|&(_, x, y)| if axis == 0 { x - gx } else { y - gy })
+            .collect();
+        (values.len() >= CENTER_MIN_FRAMES).then(|| values.iter().sum::<f32>() / values.len() as f32)
     }
 
     /// Cuánto le falta a la persona para estar centrada (fracción del cuadro,
@@ -714,31 +1004,59 @@ struct Axis {
     dead: f32,
     /// Ya en movimiento, a qué distancia del centro se detiene.
     stop: f32,
+    /// A esta distancia del centro ya está centrado.
+    centered: f32,
+    /// Distancia al centro en promedio con el eje quieto, si se sabe.
+    rest_error: Option<f32>,
     image_per_unit: f32,
     max_speed: u8,
 }
 
+/// Un eje que todavía no deja el punto justo al centro: después de moverse,
+/// al empezar a seguir y al cambiar el cuadro guía.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Centering {
+    /// Acercamientos hechos desde que empezó a centrar.
+    nudges: u8,
+    /// Si lo que está girando ahora es un acercamiento: cuándo empezó y
+    /// cuánto faltaba (promedio de los cuadros quietos).
+    nudge: Option<(Instant, f32)>,
+}
+
+impl Centering {
+    const START: Self = Self { nudges: 0, nudge: None };
+}
+
 /// Si un eje debe moverse: (hacia el lado positivo, velocidad VISCA).
 /// `moving` es el sentido en que ya gira (positivo o no), si gira, y
-/// `returning` hacia dónde giraba para volver al centro, si no terminó.
+/// `centering` si se movió y todavía no deja el punto justo al centro.
 /// Histéresis: un eje quieto arranca solo cuando el punto sale del cuadro
 /// guía; en movimiento sigue hasta dejarlo cerca del centro del cuadro, o
-/// mientras la persona siga caminando hacia ese lado. Si quedó corto, quieto
-/// lo sigue acercando, pero nunca hacia el otro lado. Recién detenido espera
-/// a que el video se ponga al día, salvo que la persona ya esté lejos. Para
-/// cambiar de sentido, primero se detiene. La velocidad es la de la persona
-/// más una corrección según la distancia al centro.
+/// mientras la persona siga caminando hacia ese lado. Después, quieto y con
+/// el video al día, lo acerca despacio hasta dejarlo justo al centro (ver
+/// `nudge_error`). Recién detenido espera a que el video se ponga al día,
+/// salvo que la persona ya esté lejos. Para cambiar de sentido, primero se
+/// detiene. La velocidad es la de la persona más una corrección según la
+/// distancia al centro.
 fn axis_command(
     a: Axis,
     moving: Option<bool>,
-    returning: Option<bool>,
+    centering: Option<Centering>,
     settling: bool,
 ) -> Option<(bool, u8)> {
+    if moving.is_none() {
+        if let Some(r) = nudge_error(&a, centering, settling) {
+            let units = GAIN * r.abs() / a.image_per_unit;
+            return Some((r > 0.0, speed_for(units, a.max_speed)));
+        }
+    }
     let e = a.error;
-    let limit = match (moving, returning) {
-        (Some(_), _) => a.stop,
-        (None, Some(positive)) if (e > 0.0) == positive => a.stop + RETURN_SLACK,
-        (None, _) => a.dead,
+    let nudging = centering.is_some_and(|c| c.nudge.is_some());
+    let limit = match moving {
+        // Un acercamiento va despacio: puede parar más cerca sin pasarse.
+        Some(_) if nudging => a.centered / 2.0,
+        Some(_) => a.stop,
+        None => a.dead,
     };
     let off = e.abs() > limit;
     let walking_along = moving.is_some_and(|positive| {
@@ -767,6 +1085,17 @@ fn axis_command(
     // Con mucho zoom puede pedir menos que la velocidad 1: va a 1 (si no,
     // arrancaría y pararía sin llegar nunca).
     Some((image_speed > 0.0, speed_for(image_speed.abs() / a.image_per_unit, a.max_speed)))
+}
+
+/// Si un eje quieto tiene que acercar el punto al centro: cuánto le falta,
+/// en promedio en los cuadros con el eje quieto. Solo mientras centra
+/// (después de moverse, al empezar a seguir, con un cuadro guía nuevo), con
+/// el video al día, dentro del cuadro guía (si no, es un movimiento
+/// normal), lejos de `centered` y si no hizo ya `MAX_NUDGES` acercamientos.
+fn nudge_error(a: &Axis, centering: Option<Centering>, settling: bool) -> Option<f32> {
+    let c = centering?;
+    let r = a.rest_error?;
+    (c.nudges < MAX_NUDGES && !settling && r.abs() > a.centered && a.error.abs() <= a.dead).then_some(r)
 }
 
 /// Pendiente (por segundo) de x y de y en puntos (t, x, y), por mínimos
@@ -1030,6 +1359,12 @@ impl AutoTracker {
         }
     }
 
+    pub async fn set_lost_preset(&self, slug: &str, preset: Option<u8>) {
+        if let Some(slot) = self.inner.lock().await.follows.get_mut(slug) {
+            slot.follow.set_lost_preset(preset);
+        }
+    }
+
     /// Deja de seguir. Si la cámara se estaba moviendo por el seguimiento, la
     /// detiene. Devuelve si había un seguimiento activo.
     pub async fn release(&self, slug: &str, reason: Option<String>) -> bool {
@@ -1083,7 +1418,18 @@ impl AutoTracker {
                 log::info!("{} en {}", reason, slug);
                 let _ = self.app.emit("follow-state", FollowState::idle(slug, Some(reason)));
             }
-            Some(_) => self.emit_state(inner, slug),
+            Some(change) => {
+                if let Some(slot) = inner.follows.get(slug) {
+                    let id = slot.follow.target_id();
+                    match change {
+                        Change::Reacquired { .. } => log::info!("En {} se sigue ahora a #{}", slug, id),
+                        Change::Searching => log::info!("En {} se busca a #{}", slug, id),
+                        Change::Found => log::info!("En {} volvió a verse #{}", slug, id),
+                        Change::Lost => {}
+                    }
+                }
+                self.emit_state(inner, slug)
+            }
         }
     }
 
@@ -1118,7 +1464,7 @@ mod tests {
     use super::*;
 
     fn obj(id: u32, x: f32, y: f32, w: f32, h: f32) -> TrackObject {
-        TrackObject { id, label: "person".into(), score: 0.9, x, y, w, h }
+        TrackObject { id, label: "person".into(), score: 0.9, x, y, w, h, look: None }
     }
 
     /// Persona de 0.1 x 0.6 con el centro horizontal en `cx` y el pecho
@@ -1172,10 +1518,19 @@ mod tests {
             velocity,
             dead: DEAD_X,
             stop: STOP_X,
+            centered: CENTERED_X,
+            rest_error: None,
             image_per_unit: image_per_unit(0x1072),
             max_speed: MAX_SPEED_PAN,
         }
     }
+
+    /// Quieto tras moverse, con el promedio de los cuadros quietos en `rest`.
+    fn quieta(error: f32, rest: f32) -> Axis {
+        Axis { rest_error: Some(rest), ..pan(error, 0.0) }
+    }
+
+    const CENTRANDO: Option<Centering> = Some(Centering { nudges: 0, nudge: None });
 
     #[test]
     fn histeresis_sigue_moviendo_hasta_acercarse_al_centro() {
@@ -1206,53 +1561,112 @@ mod tests {
     }
 
     #[test]
-    fn si_quedo_corta_la_sigue_acercando_al_centro() {
-        // Dentro del cuadro (0.09 < 0.12) pero volviendo hacia la derecha y
-        // lejos del centro: quieta, la acerca de nuevo.
-        assert_eq!(axis_command(pan(0.09, 0.0), None, Some(true), false).map(|c| c.0), Some(true));
-        // Ya cerca del centro, o si se pasó al otro lado: no la toca.
-        assert!(axis_command(pan(0.07, 0.0), None, Some(true), false).is_none());
-        assert!(axis_command(pan(-0.09, 0.0), None, Some(true), false).is_none());
-        // Sin estar volviendo, dentro del cuadro no se mueve.
-        assert!(axis_command(pan(0.09, 0.0), None, None, false).is_none());
-        // Recién detenida espera al video.
-        assert!(axis_command(pan(0.09, 0.0), None, Some(true), true).is_none());
+    fn al_parar_la_deja_justo_al_centro() {
+        // Quieta tras moverse, a 0.05 del centro (dentro del cuadro): la
+        // acerca, despacio.
+        let (right, speed) = axis_command(quieta(0.05, 0.05), None, CENTRANDO, false).unwrap();
+        assert!(right && speed <= 2, "{speed}");
+        // Si se pasó al otro lado, también: después de parar y esperar al
+        // video, no es ir y venir.
+        assert_eq!(axis_command(quieta(-0.05, -0.05), None, CENTRANDO, false).map(|c| c.0), Some(false));
+        // Ya centrada (el promedio, no el último cuadro): no la toca.
+        assert!(axis_command(quieta(0.05, 0.015), None, CENTRANDO, false).is_none());
+        // Recién detenida espera al video; sin cuadros quietos suficientes,
+        // también.
+        assert!(axis_command(quieta(0.05, 0.05), None, CENTRANDO, true).is_none());
+        assert!(axis_command(pan(0.05, 0.0), None, CENTRANDO, false).is_none());
+        // Si ya terminó de centrar, dentro del cuadro no se mueve.
+        assert!(axis_command(quieta(0.05, 0.05), None, None, false).is_none());
+        // Ya hizo todos los acercamientos: la deja.
+        let hecho = Some(Centering { nudges: MAX_NUDGES, nudge: None });
+        assert!(axis_command(quieta(0.05, 0.05), None, hecho, false).is_none());
+        // Acercándose, para más cerca que un movimiento normal.
+        let acercando = Some(Centering { nudges: 1, nudge: Some((Instant::now(), 0.05)) });
+        assert!(axis_command(pan(0.02, 0.0), Some(true), acercando, false).is_some());
+        assert!(axis_command(pan(0.005, 0.0), Some(true), acercando, false).is_none());
+        assert!(axis_command(pan(0.02, 0.0), Some(true), CENTRANDO, false).is_none());
     }
 
     #[test]
-    fn termina_de_volver_salvo_que_cambie_el_cuadro_guia() {
+    fn termina_de_centrar_y_vuelve_a_centrar_con_un_cuadro_guia_nuevo() {
         let t0 = Instant::now();
         let fuera = [person(1, 0.7, 0.5)];
         let mut f = Follow::start(&fuera, 1, None, t0).unwrap();
         f.set_zoom(0x1072);
-        // Sale del cuadro: arranca a la derecha y queda volviendo.
+        // Sale del cuadro: arranca a la derecha y queda centrando.
         let Command::Move(m) = f.on_frame(&fuera, ms(t0, 33)).commands[0] else {
             panic!("debía moverse");
         };
         assert_eq!(m.direction, PtzDirection::Right);
-        assert_eq!(f.returning, [Some(true), None]);
-        // Mucho después, quieta y con el video al día, quedó a 0.09 del
-        // centro (dentro del cuadro): la sigue acercando.
+        assert_eq!(f.centering, [CENTRANDO, CENTRANDO]);
+        // Para. Mucho después, con el video al día, quedó a 0.06 del centro
+        // (dentro del cuadro): la acerca.
         f.mark_sent(Sent::Stopped, ms(t0, 400));
-        let corta = [person(1, 0.59, 0.5)];
-        let step = f.on_frame(&corta, ms(t0, 3000));
-        assert!(matches!(step.commands[..], [Command::Move(m)] if m.direction == PtzDirection::Right));
-        // Ya cerca del centro: para y deja de volver.
-        f.mark_sent(Sent::Stopped, ms(t0, 3100));
-        let cerca = [person(1, 0.56, 0.5)];
-        assert!(f.on_frame(&cerca, ms(t0, 6000)).commands.is_empty());
-        assert_eq!(f.returning, [None, None]);
-        // Si parece caminar hacia el centro (la imagen todavía se corría
-        // cuando se tomó el cuadro), no la mueve, pero sigue volviendo.
-        f.returning = [Some(true), None];
-        let hacia_el_centro = Axis { error: 0.03, ..pan(0.09, -0.11) };
-        assert!(f.axis(0, hacia_el_centro, 0.09, None, ms(t0, 7000)).is_none());
-        assert_eq!(f.returning, [Some(true), None]);
-        // Un cuadro guía nuevo olvida que estaba volviendo: si el punto queda
-        // dentro, no se mueve.
-        f.returning = [Some(true), None];
-        f.set_guide(Guide::default());
-        assert!(f.on_frame(&corta, ms(t0, 9000)).commands.is_empty());
+        let corta = [person(1, 0.56, 0.5)];
+        let mut t = 2000;
+        let mut acerca = None;
+        while acerca.is_none() && t < 3000 {
+            acerca = f.on_frame(&corta, ms(t0, t)).commands.first().cloned();
+            t += 33;
+        }
+        assert!(matches!(acerca, Some(Command::Move(m)) if m.direction == PtzDirection::Right));
+        let c = f.centering[0].unwrap();
+        assert_eq!(c.nudges, 1);
+        assert!(c.nudge.is_some_and(|(_, rest)| (rest - 0.06).abs() < 0.01));
+        // Justo al centro: para, y con el video al día deja de centrar.
+        f.mark_sent(Sent::Stopped, ms(t0, t));
+        let centrada = [person(1, 0.505, 0.5)];
+        for _ in 0..40 {
+            assert!(f.on_frame(&centrada, ms(t0, t)).commands.is_empty());
+            t += 33;
+        }
+        assert_eq!(f.centering, [None, None]);
+        // Si después se corre un poco dentro del cuadro, no la mueve.
+        for _ in 0..20 {
+            assert!(f.on_frame(&corta, ms(t0, t)).commands.is_empty());
+            t += 33;
+        }
+        // Con un cuadro guía nuevo la lleva a su centro, aunque el punto ya
+        // quede dentro.
+        f.set_guide(Guide { x: 0.4, ..Guide::default() });
+        let mut acerca = None;
+        let hasta = t + 1500;
+        while acerca.is_none() && t < hasta {
+            acerca = f.on_frame(&corta, ms(t0, t)).commands.first().cloned();
+            t += 33;
+        }
+        // Centro nuevo en 0.52: a la corta (0.56) le falta 0.04 a la derecha.
+        assert!(matches!(acerca, Some(Command::Move(m)) if m.direction == PtzDirection::Right));
+        assert!(f.centering[0].unwrap().nudge.is_some_and(|(_, rest)| (rest - 0.04).abs() < 0.01));
+    }
+
+    #[test]
+    fn al_empezar_la_centra_aunque_este_dentro_del_cuadro() {
+        let t0 = Instant::now();
+        // A 0.06 del centro, dentro del cuadro guía: sin haberse movido
+        // nunca, la acerca.
+        let corta = [person(1, 0.44, 0.5)];
+        let mut f = Follow::start(&corta, 1, None, t0).unwrap();
+        f.set_zoom(0x1072);
+        // (Lo primero que manda es detenerla, por si se movía.)
+        let mut t = 33;
+        let mut acerca = None;
+        while acerca.is_none() && t < 1500 {
+            let commands = f.on_frame(&corta, ms(t0, t)).commands;
+            acerca = commands.into_iter().find(|c| matches!(c, Command::Move(_)));
+            t += 33;
+        }
+        assert!(matches!(acerca, Some(Command::Move(m)) if m.direction == PtzDirection::Left));
+        assert_eq!(f.centering[0].unwrap().nudges, 1);
+        // Si empieza ya centrada, no se mueve y deja de centrar.
+        let centrada = [person(1, 0.505, 0.5)];
+        let mut f = Follow::start(&centrada, 1, None, t0).unwrap();
+        f.set_zoom(0x1072);
+        for t in (33..1500).step_by(33) {
+            let commands = f.on_frame(&centrada, ms(t0, t)).commands;
+            assert!(!commands.iter().any(|c| matches!(c, Command::Move(_))));
+        }
+        assert_eq!(f.centering, [None, None]);
     }
 
     #[test]
@@ -1492,6 +1906,17 @@ mod tests {
     }
 
     #[test]
+    fn el_preset_de_respaldo_se_puede_cambiar_mientras_sigue() {
+        let t0 = Instant::now();
+        let mut f = Follow::start(&[person(1, 0.5, 0.5)], 1, None, t0).unwrap();
+        f.on_frame(&[person(1, 0.5, 0.5)], t0);
+        f.set_lost_preset(Some(5));
+        let paso = f.on_frame(&[], ms(t0, 4100));
+        assert_eq!(paso.change, Some(Change::Lost));
+        assert!(paso.commands.contains(&Command::RecallPreset(5)));
+    }
+
+    #[test]
     fn perdida_sin_preset_se_queda_quieta() {
         let t0 = Instant::now();
         let mut f = Follow::start(&[person(1, 0.5, 0.5)], 1, None, t0).unwrap();
@@ -1512,6 +1937,21 @@ mod tests {
         assert_eq!(paso.change, Some(Change::Reacquired { new_id: 9 }));
         assert_eq!(f.target_id(), 9);
         assert_eq!(f.phase(), Phase::Following);
+    }
+
+    #[test]
+    fn puede_volver_a_su_numero_de_antes() {
+        // Reaparece con un número nuevo y después el detector le devuelve el
+        // de antes: también es ella.
+        let t0 = Instant::now();
+        let mut f = Follow::start(&[person(1, 0.5, 0.5)], 1, None, t0).unwrap();
+        f.on_frame(&[person(1, 0.5, 0.5)], t0);
+        f.on_frame(&[], ms(t0, 400));
+        f.on_frame(&[person(9, 0.52, 0.5)], ms(t0, 500));
+        assert_eq!(f.target_id(), 9);
+        f.on_frame(&[], ms(t0, 900));
+        let paso = f.on_frame(&[person(1, 0.5, 0.5)], ms(t0, 1000));
+        assert_eq!(paso.change, Some(Change::Reacquired { new_id: 1 }));
     }
 
     #[test]
@@ -1544,6 +1984,181 @@ mod tests {
         mochila.label = "backpack".into();
         f.on_frame(&[mochila], ms(t0, 300));
         assert_eq!(f.target_id(), 1);
+    }
+
+    /// Ropa de prueba: casi toda de un color (una de las 24 casillas de
+    /// color) y algo de gris (piel, sombras).
+    fn ropa(color: usize) -> Vec<f32> {
+        let mut h = vec![0.0; 28];
+        h[color] = 0.75;
+        h[24] = 0.15;
+        h[26] = 0.10;
+        h
+    }
+
+    fn vestida(id: u32, cx: f32, look: &[f32]) -> TrackObject {
+        let mut o = person(id, cx, 0.5);
+        o.look = Some(look.to_vec());
+        o
+    }
+
+    /// Lo que ve el detector en dos cajas que se tapan: la ropa de las dos.
+    fn mezcla(a: &[f32], b: &[f32]) -> Vec<f32> {
+        a.iter().zip(b).map(|(x, y)| (x + y) / 2.0).collect()
+    }
+
+    /// Sigue a la roja (#5) con la azul (#6) al lado, separadas medio
+    /// segundo para que aprenda la ropa de las dos. Devuelve el tiempo.
+    fn roja_y_azul(t0: Instant) -> (Follow, Vec<f32>, Vec<f32>, u64) {
+        let (roja, azul) = (ropa(0), ropa(16));
+        let mut f = Follow::start(&[vestida(5, 0.3, &roja), vestida(6, 0.7, &azul)], 5, None, t0).unwrap();
+        let mut t = 0;
+        for _ in 0..15 {
+            f.on_frame(&[vestida(5, 0.3, &roja), vestida(6, 0.7, &azul)], ms(t0, t));
+            t += 33;
+        }
+        (f, roja, azul, t)
+    }
+
+    #[test]
+    fn si_al_cruzarse_les_cambian_el_numero_sigue_a_la_misma_persona() {
+        let t0 = Instant::now();
+        let (mut f, roja, azul, mut t) = roja_y_azul(t0);
+        // Se cruzan. Mientras se tapan, no aprende la ropa mezclada.
+        for _ in 0..30 {
+            let m = mezcla(&roja, &azul);
+            f.on_frame(&[vestida(5, 0.5, &m), vestida(6, 0.52, &m)], ms(t0, t));
+            t += 33;
+        }
+        assert!(similarity(&f.look.as_ref().unwrap().hist, &roja) > 0.99);
+        // Ya separadas, BoT-SORT les intercambió los números: la roja sigue
+        // hacia la derecha con el 6. Se pasa al 6 tras LOOK_CONFIRM cuadros.
+        let mut cambio = None;
+        for i in 0..LOOK_CONFIRM {
+            let paso = f.on_frame(&[vestida(6, 0.62, &roja), vestida(5, 0.38, &azul)], ms(t0, t));
+            t += 33;
+            if paso.change.is_some() {
+                cambio = Some((i, paso.change));
+            }
+        }
+        assert_eq!(cambio, Some((LOOK_CONFIRM - 1, Some(Change::Reacquired { new_id: 6 }))));
+        assert_eq!(f.target_id(), 6);
+        // Y ahí se queda.
+        let paso = f.on_frame(&[vestida(6, 0.64, &roja), vestida(5, 0.36, &azul)], ms(t0, t));
+        assert_eq!(paso.change, None);
+        assert_eq!(f.target_id(), 6);
+    }
+
+    #[test]
+    fn para_cambiar_de_numero_pide_varios_cuadros_seguidos() {
+        let t0 = Instant::now();
+        let (mut f, roja, azul, mut t) = roja_y_azul(t0);
+        for _ in 0..2 {
+            for _ in 0..LOOK_CONFIRM - 1 {
+                f.on_frame(&[vestida(6, 0.3, &roja), vestida(5, 0.7, &azul)], ms(t0, t));
+                t += 33;
+            }
+            f.on_frame(&[vestida(5, 0.3, &roja), vestida(6, 0.7, &azul)], ms(t0, t));
+            t += 33;
+        }
+        assert_eq!(f.target_id(), 5);
+    }
+
+    #[test]
+    fn si_se_visten_igual_la_ropa_no_decide() {
+        // El límite: dos trajes oscuros. Si les intercambian los números, la
+        // ropa no lo nota y sigue al número (como antes de mirar la ropa).
+        let mut traje = vec![0.0; 28];
+        traje[24] = 0.6;
+        traje[25] = 0.25;
+        traje[3] = 0.15;
+        let mut otro = traje.clone();
+        otro[24] = 0.5;
+        otro[25] = 0.35;
+        let t0 = Instant::now();
+        let mut f = Follow::start(&[vestida(5, 0.3, &traje), vestida(6, 0.7, &otro)], 5, None, t0).unwrap();
+        let mut t = 0;
+        for _ in 0..15 {
+            f.on_frame(&[vestida(5, 0.3, &traje), vestida(6, 0.7, &otro)], ms(t0, t));
+            t += 33;
+        }
+        for _ in 0..20 {
+            f.on_frame(&[vestida(6, 0.3, &traje), vestida(5, 0.7, &otro)], ms(t0, t));
+            t += 33;
+        }
+        assert_eq!(f.target_id(), 5);
+        // Si su número desaparece, el de la otra tampoco la reemplaza.
+        for _ in 0..20 {
+            f.on_frame(&[vestida(6, 0.45, &traje)], ms(t0, t));
+            t += 33;
+        }
+        assert_eq!(f.target_id(), 5);
+        assert_eq!(f.phase(), Phase::Searching);
+    }
+
+    #[test]
+    fn la_reconoce_aunque_salga_con_el_numero_de_la_otra() {
+        let t0 = Instant::now();
+        let (mut f, roja, azul, mut t) = roja_y_azul(t0);
+        // La azul pasa por delante y la tapa entera: solo se ve el 6.
+        for _ in 0..12 {
+            f.on_frame(&[vestida(6, 0.35, &azul)], ms(t0, t));
+            t += 33;
+        }
+        assert_eq!(f.target_id(), 5);
+        assert_eq!(f.phase(), Phase::Searching);
+        // Al salir, BoT-SORT le da a la roja el 6 y a la azul un número
+        // nuevo, justo donde estaba la roja. Sin mirar la ropa, el 7 sería
+        // "ella" (nuevo y cerca): ahora es el 6, porque es la roja.
+        let mut cambio = None;
+        for _ in 0..LOOK_CONFIRM {
+            let paso = f.on_frame(&[vestida(6, 0.6, &roja), vestida(7, 0.3, &azul)], ms(t0, t));
+            t += 33;
+            cambio = cambio.or(paso.change);
+        }
+        assert_eq!(cambio, Some(Change::Reacquired { new_id: 6 }));
+        assert_eq!(f.target_id(), 6);
+    }
+
+    #[test]
+    fn no_toma_a_alguien_nuevo_con_otra_ropa() {
+        let t0 = Instant::now();
+        let (mut f, roja, azul, mut t) = roja_y_azul(t0);
+        // Desaparece y aparece alguien nuevo justo donde estaba, de azul.
+        for _ in 0..20 {
+            f.on_frame(&[vestida(6, 0.7, &azul), vestida(7, 0.32, &ropa(8))], ms(t0, t));
+            t += 33;
+        }
+        assert_eq!(f.target_id(), 5);
+        // Ella reaparece más lejos de lo que se acepta solo por cercanía:
+        // por la ropa sí.
+        for _ in 0..LOOK_CONFIRM {
+            f.on_frame(&[vestida(6, 0.7, &azul), vestida(7, 0.32, &ropa(8)), vestida(8, 0.0, &roja)], ms(t0, t));
+            t += 33;
+        }
+        assert_eq!(f.target_id(), 8);
+    }
+
+    #[test]
+    fn la_busca_hacia_donde_caminaba() {
+        // Sin ropa (detector viejo u objeto sin color): camina a la derecha,
+        // pasa detrás de una columna y sale con otro número más allá de
+        // REACQUIRE_DISTANCE. Quien quedó atrás a la misma distancia, no.
+        let t0 = Instant::now();
+        let mut f = Follow::start(&[person(1, 0.2, 0.5)], 1, None, t0).unwrap();
+        f.set_guide(Guide { x: 0.0, y: 0.0, w: 1.0, h: 1.0 });
+        let mut t = 0;
+        while t <= 1500 {
+            f.on_frame(&[person(1, 0.2 + 0.25 * t as f32 / 1000.0, 0.5)], ms(t0, t));
+            t += 33;
+        }
+        let ultima = 0.2 + 0.25 * (t - 33) as f32 / 1000.0;
+        while t < 2700 {
+            f.on_frame(&[], ms(t0, t));
+            t += 33;
+        }
+        let paso = f.on_frame(&[person(8, ultima + 0.3, 0.5), person(9, ultima - 0.3, 0.5)], ms(t0, t));
+        assert_eq!(paso.change, Some(Change::Reacquired { new_id: 8 }));
     }
 
     #[test]
@@ -1722,9 +2337,9 @@ mod tests {
     }
 
     const ZOOMS: [u16; 5] = [0x0000, 0x1072, 0x2000, 0x3000, 0x4000];
-    /// Cerca del centro del cuadro guía: donde para al moverse, más lo que
-    /// tolera antes de acercarla otra vez, más el temblor de la caja.
-    const NEAR_CENTER: f32 = STOP_X + RETURN_SLACK + 0.02;
+    /// Justo al centro del cuadro guía: lo que tolera, más un poco porque la
+    /// caja tiembla y el promedio de unos pocos cuadros no la quita del todo.
+    const NEAR_CENTER: f32 = CENTERED_X + 0.01;
 
     #[test]
     fn centra_sin_ir_y_venir_con_cualquier_zoom() {
@@ -1757,20 +2372,20 @@ mod tests {
         // Otra cámara u otro lente pueden correr la imagen de 0.5 a 1.4 veces
         // lo medido: tiene que centrar y acompañar a quien camina sin ir y
         // venir. (Con 0.5 veces, a quien cruza medio cuadro por segundo ya no
-        // lo alcanza, y cuando se detiene tarda unos 7 s en volver a
+        // lo alcanza, y cuando se detiene tarda hasta 10 s en volver a
         // centrarla, de a poco: eso pide calibrar esa cámara.)
         for ratio in [0.5, 0.7, 1.0, 1.4] {
             for zoom in ZOOMS {
                 let k = image_per_unit(zoom) * ratio;
                 let what = format!("zoom {zoom:#06x} x{ratio}");
-                let quieta = simulate(zoom, ratio, 10, |_| 0.3 / k);
+                let quieta = simulate(zoom, ratio, 14, |_| 0.3 / k);
                 assert_eq!(quieta.reversals(), 0, "{what}: {:?}", quieta.commands);
-                assert!(quieta.final_error() < DEAD_X, "{what}: quedó a {}", quieta.final_error());
+                assert!(quieta.final_error() < NEAR_CENTER, "{what}: quedó a {}", quieta.final_error());
                 quieta.assert_rate_ok(&what);
-                let camina = simulate(zoom, ratio, 12, move |t| (t.clamp(1.0, 5.0) - 1.0) * 0.3 / k);
+                let camina = simulate(zoom, ratio, 16, move |t| (t.clamp(1.0, 5.0) - 1.0) * 0.3 / k);
                 assert!(camina.worst_error() < 0.45, "{what}: se alejó {}", camina.worst_error());
                 assert!(camina.reversals() <= 1, "{what}: {:?}", camina.commands);
-                assert!(camina.final_error() < DEAD_X, "{what}: quedó a {}", camina.final_error());
+                assert!(camina.final_error() < NEAR_CENTER, "{what}: quedó a {}", camina.final_error());
                 camina.assert_rate_ok(&what);
             }
         }
@@ -1790,10 +2405,10 @@ mod tests {
                 assert!(quieta.final_error() < NEAR_CENTER, "{what}: quedó a {}", quieta.final_error());
                 quieta.assert_rate_ok(&what);
                 let walk = move |t: f32| (t.clamp(1.0, 5.0) - 1.0) * 0.3 / k;
-                let camina = simulate_with(zoom, cam, 10, Guide::default(), walk);
+                let camina = simulate_with(zoom, cam, 14, Guide::default(), walk);
                 assert!(camina.worst_error() < 0.3, "{what}: se alejó {}", camina.worst_error());
                 assert!(camina.reversals() <= 1, "{what}: {:?}", camina.commands);
-                assert!(camina.final_error() < DEAD_X, "{what}: quedó a {}", camina.final_error());
+                assert!(camina.final_error() < NEAR_CENTER, "{what}: quedó a {}", camina.final_error());
                 camina.assert_rate_ok(&what);
             }
         }
@@ -1814,13 +2429,14 @@ mod tests {
                 assert_eq!(quieta.reversals(), 0, "{what}: {:?}", quieta.commands);
                 assert!(quieta.final_error() < NEAR_CENTER, "{what}: quedó a {}", quieta.final_error());
                 let walk = move |t: f32| (t.clamp(1.0, 5.0) - 1.0) * 0.3 / k;
-                let camina = simulate_with(zoom, cam, 12, Guide::default(), walk);
+                let camina = simulate_with(zoom, cam, 14, Guide::default(), walk);
                 assert!(camina.worst_error() < 0.45, "{what}: se alejó {}", camina.worst_error());
                 assert!(camina.reversals() <= 1, "{what}: {:?}", camina.commands);
-                assert!(camina.final_error() < DEAD_X, "{what}: quedó a {}", camina.final_error());
+                assert!(camina.final_error() < NEAR_CENTER, "{what}: quedó a {}", camina.final_error());
             }
         }
     }
+
 
     #[test]
     fn no_pierde_a_quien_camina() {
@@ -1828,16 +2444,16 @@ mod tests {
         // quien cruza medio cuadro por segundo llega cerca del borde antes de
         // que la cámara se entere; lo que importa es que no salga (el
         // detector la pierde si su centro pasa de 0.45) y que al pararse la
-        // cámara vuelva una sola vez.
+        // cámara vuelva una sola vez y la deje justo al centro.
         for (paso, limite) in [(0.3, 0.3), (0.5, 0.45)] {
             for zoom in ZOOMS {
                 let k = image_per_unit(zoom);
                 let walk = move |t: f32| (t.clamp(1.0, 5.0) - 1.0) * paso / k;
-                let sim = simulate(zoom, 1.0, 10, walk);
+                let sim = simulate(zoom, 1.0, 14, walk);
                 let what = format!("paso {paso} zoom {zoom:#06x}");
                 assert!(sim.worst_error() < limite, "{what}: se alejó {}", sim.worst_error());
                 assert!(sim.reversals() <= 1, "{what}: {:?}", sim.commands);
-                assert!(sim.final_error() < DEAD_X, "{what}: quedó a {}", sim.final_error());
+                assert!(sim.final_error() < NEAR_CENTER, "{what}: quedó a {}", sim.final_error());
                 sim.assert_rate_ok(&what);
             }
         }
