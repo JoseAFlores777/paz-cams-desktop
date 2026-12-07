@@ -209,7 +209,7 @@ En la página de una cámara, tarjeta **Seguir a una persona**:
 3. Para dejar de seguir: **Soltar** o la tecla **Esc**. Tocar el joystick, **Ir a inicio** o un preset también devuelven el control manual al instante. El **zoom no**: puedes acercar o alejar mientras sigue.
 4. Si alguien se cruza y la persona desaparece, la cámara espera unos segundos a que reaparezca cerca (aunque el detector le dé otro número). Si no vuelve, hace lo que diga **Si se pierde de vista**: quedarse quieta o ir a un preset (por ejemplo un plano general). Se guarda por cámara.
 
-Necesita PTZ habilitado. El primer arranque del detector después de instalar o compilar tarda bastante más (30 s o más) porque macOS revisa sus bibliotecas; los siguientes, ~4 s.
+Necesita PTZ habilitado y el seguimiento automático propio de la cámara apagado (si está encendido, la cámara no obedece; ver Troubleshooting). Con mucho zoom la cámara gira más despacio, y si la persona camina la acompaña a su paso. El primer arranque del detector después de instalar o compilar tarda bastante más (30 s o más) porque macOS revisa sus bibliotecas; los siguientes, ~4 s.
 
 ## Configuración recomendada de las PTZOptics
 
@@ -220,6 +220,7 @@ En la web de la cámara (`http://<IP_camara>`):
 - **Video > Codec**: H.264 (no H.265 — el WebView no lo decodifica eficientemente)
 - **Video > Stream 1**: 1920×1080 @ 25 fps, bitrate 2-4 Mbps (suficiente para LAN)
 - **Video > Stream 2**: 640×360 a 30 fps. Lo lee el detector
+- **Seguimiento automático de la cámara (auto tracking)**: apagado. Si está encendido, la cámara rechaza el joystick y el seguimiento de la app, y se mueve sola
 
 El detector lee siempre el Stream 2 (`/2`), aunque la cámara use `/1` para el video: YOLO reduce la imagen a 640 px de todas formas, y en 1080p no alcanzaba los 30 fps.
 
@@ -235,7 +236,7 @@ El detector lee siempre el Stream 2 (`/2`), aunque la cámara use `/1` para el v
 
 **Bytes VISCA validados contra spec PTZOptics**: en `src-tauri/src/visca.rs` hay tests unitarios que verifican que cada comando coincida byte por byte con el VISCA over IP Command List oficial de PTZOptics.
 
-**Seguir a una persona** (`autotrack.rs`): apunta al centro horizontal y al tercio superior del cuerpo. No se mueve mientras la persona esté dentro de una zona muerta (12% del ancho, 25% del alto) y, ya en movimiento, sigue hasta la mitad de esa zona, para no arrancar y frenar a cada rato. La velocidad crece con la distancia al centro (máximo 14 de 24 en pan). Manda como mucho una orden cada 120 ms y repite la vigente cada segundo. Si la persona deja de verse frena a los 300 ms, la busca 4 s (otra persona del mismo tipo y tamaño parecido, a menos de un cuarto de cuadro de donde estaba) y después aplica el plan B. Los tests de `autotrack.rs` cubren cada caso sin cámara.
+**Seguir a una persona** (`autotrack.rs`): apunta al centro horizontal y al tercio superior del cuerpo. No se mueve mientras la persona esté dentro de una zona muerta (12% del ancho, 25% del alto) y, ya en movimiento, sigue hasta la mitad de esa zona o mientras la persona siga caminando hacia ese lado. Lo demás sale de dos cosas medidas en la PTZOptics de prueba: el video llega al detector ~0.4 s tarde, y una misma velocidad VISCA corre la imagen unas seis veces más con el zoom a tres cuartos que abierto. Con la versión anterior, que no lo tenía en cuenta, la cámara se pasaba, volvía y perdía a la persona en cuanto había zoom. Ahora la app le pregunta el zoom a la cámara cada medio segundo y decide la velocidad en anchos de cuadro por segundo: la de la persona más una corrección según la distancia al centro (máximo 18 de 24 en pan; más rápido la cámara casi no gira). Descuenta lo que la cámara ya giró desde que se tomó el cuadro, nunca da la vuelta sin parar antes, y después de parar espera 0.6 s a que el video la muestre quieta. Calcula como si la imagen corriera un 40% más de lo medido: en simulación, con cámaras que la corran entre 0.5 y 1.4 veces lo medido, centra sin ir y venir y acompaña a quien camina (a quien camina rápido, desde 0.7 veces). Manda como mucho una orden cada 120 ms y repite la vigente cada segundo. Si la persona deja de verse frena a los 300 ms, la busca 4 s (otra persona del mismo tipo y tamaño parecido, a menos de un cuarto de cuadro de donde estaba) y después aplica el plan B. Los tests de `autotrack.rs` cubren cada caso sin cámara, incluida una cámara simulada con lo medido.
 
 **Persistencia**: SQLite en `<app data dir>/paz-cams.db`. La DB se crea automáticamente al primer arranque. Puedes inspeccionarla con cualquier cliente SQLite.
 
@@ -262,7 +263,7 @@ El detector lee siempre el Stream 2 (`/2`), aunque la cámara use `/1` para el v
 - Si dice "Falta ultralytics", el build de PyInstaller falló — repítelo.
 
 **La cámara va a los presets pero no se mueve con el joystick ni al seguir**:
-- Si a una orden de movimiento la cámara contesta `90 61 41 FF` ("no ejecutable"), es un estado de la cámara, no de la app. Nos pasó con la PTZOptics de prueba: rechazaba joystick, zoom e "Ir a inicio", pero aceptaba ir a una posición. Reiniciarla no lo arregló. Revisa su página web y el control remoto.
+- Si a una orden de movimiento la cámara contesta `90 61 41 FF` ("no ejecutable"), tiene encendido su propio seguimiento automático (auto tracking). Nos pasó con la PTZOptics de prueba: rechazaba joystick, zoom e "Ir a inicio", pero aceptaba ir a una posición, y además se movía y hacía zoom sola. Reiniciarla no lo arregla: el ajuste se guarda. Apágalo en la página web de la cámara, o por VISCA: `echo -ne '\x81\x0a\x11\x54\x03\xff' | nc -u -w1 192.168.1.100 1259`.
 
 ## Roadmap
 
@@ -270,7 +271,9 @@ El detector lee siempre el Stream 2 (`/2`), aunque la cámara use `/1` para el v
 - [x] Control PTZ vía VISCA UDP nativo en Rust
 - [x] Detección IA con YOLOv8
 - [x] Seguir a una persona con un clic (número estable por persona, soltar, plan B si se pierde)
-- [ ] Encuadre inteligente: seguir a un grupo, tamaño de plano con zoom, velocidad según el zoom, zonas del escenario
+- [x] Seguir según el zoom y el atraso del video, sin ir y venir (calibrado en la PTZOptics de prueba)
+- [ ] Calibrar cada cámara: cuánto corre la imagen con cada zoom (hoy se usa lo medido en la de prueba)
+- [ ] Encuadre inteligente: seguir a un grupo, tamaño de plano con zoom, zonas del escenario
 - [ ] Más robusto: reconocer a quien se sigue por su ropa, cámara fija de plano abierto para elegir, atajos de teclado
 - [x] SQLite local para persistencia
 - [x] CRUD de cámaras con reload en caliente de go2rtc
