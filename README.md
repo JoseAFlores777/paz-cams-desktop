@@ -1,6 +1,8 @@
+<p align="center"><img src="src-tauri/icons/128x128@2x.png" width="128" alt="Iglesia Bautista El Calvario"></p>
+
 # El Calvario Studio — Camera Management Desktop App
 
-App de escritorio nativa (Windows/Mac/Linux) de la Iglesia Bautista El Calvario para manejar sus cámaras PTZOptics: video en vivo de baja latencia (<200 ms en LAN), detección de personas por IA y "seguir a una persona" con un clic. Los colores y el ícono salen del logo de la iglesia.
+App de escritorio nativa (Windows/Mac/Linux) de la Iglesia Bautista El Calvario (Tegucigalpa, Honduras) para manejar sus cámaras PTZOptics: video en vivo de baja latencia (<200 ms en LAN), detección de personas por IA y "seguir a una persona" con un clic. Los colores y el ícono salen del logo de la iglesia.
 
 > **¿Solo quieres instalarla y usarla?** Lee **[INSTALAR.md](INSTALAR.md)**: instaladores de Windows y Mac (Siguiente, Siguiente, Instalar) y los primeros pasos. Lo de abajo es para quien la desarrolla.
 
@@ -364,3 +366,7 @@ El detector lee siempre el Stream 2 (`/2`), aunque la cámara use `/1` para el v
 - [ ] Notificaciones de escritorio para detecciones críticas
 - [ ] Reconocimiento facial (CompreFace local)
 - [ ] Modo multi-monitor / wall-mode
+
+---
+
+© 2026 Iglesia Bautista El Calvario · Tegucigalpa, Honduras. Todos los derechos reservados. Ver [LICENSE](LICENSE).

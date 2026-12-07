@@ -1,3 +1,5 @@
+<p align="center"><img src="src-tauri/icons/128x128@2x.png" width="128" alt="Iglesia Bautista El Calvario"></p>
+
 # Instalar El Calvario Studio
 
 El Calvario Studio es la app para manejar las cámaras PTZOptics de la iglesia: ver el video de todas, moverlas, guardar posiciones y seguir a una persona automáticamente.
@@ -66,15 +68,17 @@ Después la abres con el ícono del escritorio o desde el menú Inicio (escribe 
 
    Esto se hace una sola vez. La app ya instalada abre sin avisos.
 
-3. **Bienvenida**: lee y haz clic en **Continuar**.
+3. **Introducción**: lee y haz clic en **Continuar**.
 
-4. **Instalar**: haz clic en **Instalar**. El Mac pide tu contraseña: es la misma con la que entras al Mac.
+4. **Selección de destino**: ya viene elegida la única opción (*Instalar para todos los usuarios de esta computadora*). Haz clic en **Continuar**.
 
-5. Cuando diga que la instalación se completó, haz clic en **Cerrar**. Si pregunta si quieres trasladar el instalador a la papelera, puedes decir que sí.
+5. **Tipo de instalación**: haz clic en **Instalar**. El Mac pide tu contraseña: es la misma con la que entras al Mac.
 
-6. **Abre la app** desde **Aplicaciones** o **Launchpad**: *El Calvario Studio*.
+6. Cuando diga que la instalación se completó, haz clic en **Cerrar**. Si pregunta si quieres trasladar el instalador a la papelera, puedes decir que sí.
 
-7. **Red local** (macOS 15 o más nuevo): la primera vez, el Mac pregunta si permites que El Calvario Studio busque dispositivos en tu red local. Haz clic en **Permitir**. Sin ese permiso la app no ve las cámaras.
+7. **Abre la app** desde **Aplicaciones** o **Launchpad**: *El Calvario Studio*.
+
+8. **Red local** (macOS 15 o más nuevo): la primera vez, el Mac pregunta si permites que El Calvario Studio busque dispositivos en tu red local. Haz clic en **Permitir**. Sin ese permiso la app no ve las cámaras.
    Si dijiste que no: **Ajustes del Sistema** → **Privacidad y seguridad** → **Red local** → activa **El Calvario Studio**.
 
 ---
@@ -115,7 +119,7 @@ Por si acaso, antes guarda una copia: **Cámaras** → **Guardar copia…**.
 **No encuentra las cámaras con «Buscar en la red».**
 - Revisa que la computadora esté en la misma red que las cámaras.
 - **Windows**: la red tiene que estar marcada como **privada**. **Configuración** → **Red e Internet** → tu red (Ethernet o Wi-Fi) → **Tipo de perfil de red** → **Privada**. En una red pública, el firewall bloquea la búsqueda.
-- **Mac**: revisa el permiso de **Red local** (paso 7 de la instalación en Mac).
+- **Mac**: revisa el permiso de **Red local** (paso 8 de la instalación en Mac).
 - Si aun así no aparece, agrégala a mano con su dirección IP (**Agregar cámara**).
 
 **Se ve la cámara en la lista, pero no el video («Conectando…» o «Sin señal»).**
@@ -135,3 +139,7 @@ Por si acaso, antes guarda una copia: **Cámaras** → **Guardar copia…**.
 - Instálala con el archivo `.pkg` (no copiando la app desde otra computadora) y sigue el paso 2 de la instalación en Mac.
 
 Si nada de esto funciona, anota qué dice la pantalla (o toma una foto) y pásaselo a quien administra la app.
+
+---
+
+© 2026 Iglesia Bautista El Calvario · Tegucigalpa, Honduras. Todos los derechos reservados. Ver [LICENSE](LICENSE).

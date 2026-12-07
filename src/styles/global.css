@@ -732,6 +732,9 @@ kbd {
 .settings-section h3 { margin: 0; font-size: var(--fs-md); font-weight: 600; }
 .settings-section p { margin: 0; }
 .settings-section__actions { display: flex; gap: var(--s2); margin-top: var(--s1); }
+.settings-section.about { flex-direction: row; align-items: center; gap: var(--s3); }
+.about__logo { width: 44px; height: 44px; flex: none; display: block; }
+.about__version { font-weight: 400; color: var(--text-3); }
 
 /* ========== TABLE ========== */
 .table {

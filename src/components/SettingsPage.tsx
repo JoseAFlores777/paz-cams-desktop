@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
+import logo from "../assets/logo.png";
 import { api } from "../lib/api";
 import { slugify, uniqueSlug } from "../lib/labels";
 import { collectSettings, restoreSettings } from "../lib/settings";
@@ -62,6 +64,30 @@ const count = (n: number, one: string, many: string) => (n === 1 ? `1 ${one}` : 
 
 /** Guardar y cargar cámaras, posiciones y ajustes de este equipo en un
  *  archivo: para pasarlos a otra computadora o recuperarlos. */
+/** Qué app es, su versión y de quién es: al final de Cámaras. */
+function AboutSection() {
+  const [version, setVersion] = useState<string | null>(null);
+  useEffect(() => {
+    getVersion()
+      .then(setVersion)
+      .catch(() => setVersion(null));
+  }, []);
+  return (
+    <section className="settings-section about">
+      <img className="about__logo" src={logo} alt="" />
+      <div>
+        <h3>
+          El Calvario Studio
+          {version && <span className="about__version"> · versión {version}</span>}
+        </h3>
+        <p className="hint">
+          © 2026 Iglesia Bautista El Calvario · Tegucigalpa, Honduras. Todos los derechos reservados.
+        </p>
+      </div>
+    </section>
+  );
+}
+
 function BackupSection({ onImported }: { onImported: () => void }) {
   const [withPasswords, setWithPasswords] = useState(false);
   const [confirmImport, setConfirmImport] = useState(false);
@@ -322,6 +348,7 @@ export function SettingsPage() {
       )}
 
       {cameras !== null && <BackupSection onImported={reload} />}
+      <AboutSection />
 
       {discovering && (
         <DiscoveryModal

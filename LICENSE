@@ -1,0 +1,26 @@
+El Calvario Studio
+Copyright © 2026 Iglesia Bautista El Calvario, Tegucigalpa, Honduras.
+Todos los derechos reservados.
+
+Este programa, su código, su nombre y el logo de la Iglesia Bautista El
+Calvario son propiedad de la Iglesia Bautista El Calvario. Su uso está
+destinado a la iglesia. No se permite copiarlo, distribuirlo, modificarlo
+ni publicarlo fuera de ella sin permiso por escrito de la iglesia.
+
+El programa se entrega «tal cual», sin garantías de ningún tipo.
+
+
+Componentes de otros autores
+----------------------------
+
+La app incluye programas de otros autores. Cada uno conserva su propia
+licencia, que este aviso no cambia:
+
+- go2rtc (servidor de video): licencia MIT.
+- Ultralytics YOLOv8 y el modelo yolov8n (detector de personas y su
+  seguimiento, BoT-SORT): licencia AGPL-3.0.
+- PyTorch y torchvision: licencia BSD de 3 cláusulas.
+- OpenCV: licencia Apache 2.0.
+- NumPy y lap: licencias BSD.
+- Tauri: licencias MIT y Apache 2.0.
+- React, React Router y Zustand: licencia MIT.

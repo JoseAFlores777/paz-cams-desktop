@@ -113,6 +113,8 @@ Al tocar `requirements.txt`, `build.sh` o `build.ps1`, prueba el ejecutable empa
 - Mac: `.pkg` y no `.dmg` porque lo que instala Installer no queda en cuarentena (sin firma, con el `.dmg` macOS revisaría la app descargada). `build-mac.sh` pone `BundleIsRelocatable` en NO: si no, con otra copia de la app en el disco (las de `target/`), Installer actualiza esa en vez de dejarla en Aplicaciones. `distribution.xml` limita a arm64 y macOS 14 (el wheel de torch 2.15 es `macosx_14_0_arm64`; `minimumSystemVersion` en `tauri.conf.json` dice lo mismo). `src-tauri/Info.plist` (Tauri lo mezcla con el suyo) trae `NSLocalNetworkUsageDescription`: el texto del permiso de red local de macOS 15.
 - Windows: NSIS en español, `installMode` `currentUser` (sin UAC). Sin firma de código: SmartScreen avisa y se sigue con «Más información → Ejecutar de todas formas».
 - El repo es privado: los releases solo los ve quien tiene acceso.
+- Imágenes de los instaladores (logo y colores de la app): `scripts/imagenes-instaladores.py` las dibuja desde `src-tauri/icons/icon.png` → `src-tauri/installer/windows-sidebar.bmp` y `windows-header.bmp` (`bundle.windows.nsis`) y `scripts/mac-pkg/resources/fondo.png` (`<background>` de `distribution.xml`). Están versionadas: se rehacen solo si cambia el logo.
+- Derechos: «© 2026 Iglesia Bautista El Calvario, Tegucigalpa, Honduras. Todos los derechos reservados.» va en `bundle.copyright` (Info.plist de Mac, propiedades del .exe), en las pantallas del .pkg, en el bloque «Acerca de» al final de Cámaras (`AboutSection` en `SettingsPage.tsx`, con la versión de `getVersion`), en `LICENSE`, el README e `INSTALAR.md`. `LICENSE` lista los componentes de terceros con su licencia (ultralytics/YOLOv8 es AGPL-3.0).
 
 ## Cuando edites algo común
 
