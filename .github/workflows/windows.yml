@@ -5,11 +5,21 @@ name: Windows
 #
 # Corre solo cuando se pide (Actions → Windows → Run workflow) o con una
 # etiqueta v*: tarda ~30 min, y en un repo privado los minutos de Windows
-# cuentan doble en el plan de GitHub.
+# cuentan doble en el plan de GitHub. Con una etiqueta (o a mano, llenando
+# «release»), además sube el instalador al release de esa etiqueta (lo crea si
+# todavía no existe).
 on:
   workflow_dispatch:
+    inputs:
+      release:
+        description: "Etiqueta del release al que subir el instalador (vacío: solo queda como artefacto)"
+        required: false
+        default: ""
   push:
     tags: ["v*"]
+
+permissions:
+  contents: write
 
 jobs:
   instalador:
@@ -41,9 +51,29 @@ jobs:
         # artefactos del plan gratuito es chico.
         run: .\scripts\build-windows.ps1 -Bundles nsis
 
+      - name: Nombrar el instalador
+        shell: pwsh
+        # Tauri lo llama «El Calvario Studio_<versión>_x64-setup.exe»; en el
+        # release los espacios se vuelven puntos. Este nombre se lee mejor
+        # junto al .pkg de Mac.
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $exe = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          New-Item -ItemType Directory -Force salida | Out-Null
+          Copy-Item $exe.FullName "salida/El-Calvario-Studio-$version-windows.exe"
+          Get-ChildItem salida
+
       - uses: actions/upload-artifact@v4
         with:
-          name: paz-cams-windows
-          path: src-tauri/target/release/bundle/nsis/*.exe
+          name: el-calvario-studio-windows
+          path: salida/*.exe
           retention-days: 7
           if-no-files-found: error
+
+      - name: Subir al release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release || github.ref_name }}
+          files: salida/*.exe
+          fail_on_unmatched_files: true

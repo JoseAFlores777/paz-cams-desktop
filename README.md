@@ -2,6 +2,8 @@
 
 App de escritorio nativa (Windows/Mac/Linux) de la Iglesia Bautista El Calvario para manejar sus cámaras PTZOptics: video en vivo de baja latencia (<200 ms en LAN), detección de personas por IA y "seguir a una persona" con un clic. Los colores y el ícono salen del logo de la iglesia.
 
+> **¿Solo quieres instalarla y usarla?** Lee **[INSTALAR.md](INSTALAR.md)**: instaladores de Windows y Mac (Siguiente, Siguiente, Instalar) y los primeros pasos. Lo de abajo es para quien la desarrolla.
+
 ## Arquitectura
 
 Todo corre **localmente** en una sola máquina conectada a la LAN de las cámaras. No requiere servidor, internet, ni Docker después de instalar.
@@ -189,15 +191,24 @@ Abre la ventana en modo dev con hot-reload del frontend.
 
 ### 5. Build de producción
 
+En Mac, el instalador que se reparte es un `.pkg`:
+
 ```bash
-npm run tauri:build
+./scripts/build-mac.sh
 ```
 
-Produce instaladores en `src-tauri/target/release/bundle/`:
+Baja lo que falte (go2rtc, el modelo, el detector; `DETECTOR=nuevo` lo recompila aunque exista), prueba el detector empaquetado, compila la app y arma `src-tauri/target/release/bundle/pkg/El-Calvario-Studio-<versión>-mac.pkg`. Es el instalador de «Continuar, Instalar» que deja la app en Aplicaciones, con las pantallas de bienvenida y cierre en español (`scripts/mac-pkg/`). Se eligió en vez del `.dmg` porque lo que instala un `.pkg` no queda marcado como descargado de internet: macOS pide permiso una sola vez, para el instalador, y no para la app ni para go2rtc y el detector. No está firmado: la primera vez macOS lo bloquea y hay que permitirlo en *Privacidad y seguridad* (ver [INSTALAR.md](INSTALAR.md)). Solo para Mac con chip Apple y macOS 14 o más nuevo, que es lo que pide el torch del detector; el instalador se niega en las demás.
 
-- Windows: `.msi` y `.exe` (NSIS)
-- Mac: `.dmg`
-- Linux: `.AppImage` y `.deb`
+`npm run tauri:build` sigue sirviendo y produce en `src-tauri/target/release/bundle/` lo de `bundle.targets`: `.msi` y `.exe` en Windows, `.dmg` en Mac, `.AppImage` y `.deb` en Linux.
+
+### Publicar una versión
+
+1. Subir la versión en `package.json`, `src-tauri/Cargo.toml` y `src-tauri/tauri.conf.json` (la misma en los tres).
+2. `./scripts/build-mac.sh` en una Mac con chip Apple.
+3. Commit, y una etiqueta `v<versión>` empujada a GitHub: `git tag v0.2.0 && git push origin v0.2.0`. La etiqueta lanza el workflow de Windows, que compila el `.exe` y lo sube solo al release de esa etiqueta (~30 min).
+4. Crear el release con las notas y el `.pkg`: `gh release create v0.2.0 --title "El Calvario Studio 0.2.0" --notes-file <notas> src-tauri/target/release/bundle/pkg/*.pkg`. Si el workflow terminó antes, el release ya existe: `gh release upload v0.2.0 <pkg>` y `gh release edit v0.2.0 --notes-file <notas>`.
+
+Si el workflow de Windows falla, se corrige y se vuelve a lanzar a mano (*Actions → Windows → Run workflow*) llenando `release` con la etiqueta.
 
 ### 6. Compilar en Windows
 
@@ -218,7 +229,9 @@ Un solo script hace los pasos 2, 3, 3b y 5. En una PC con Windows 10 u 11:
    - `nsis\El Calvario Studio_<versión>_x64-setup.exe`: el de siempre (Siguiente, Siguiente).
    - `msi\El Calvario Studio_<versión>_x64_en-US.msi`: para instalar en varias computadoras.
 
-**Sin una PC con Windows**, lo compila GitHub: en el repo, *Actions → Windows → Run workflow* (`.github/workflows/windows.yml`). El instalador `.exe` queda 7 días como artefacto de esa corrida. Corre solo cuando se pide, porque tarda ~30 min y en un repo privado los minutos de Windows cuentan doble.
+**Sin una PC con Windows**, lo compila GitHub: en el repo, *Actions → Windows → Run workflow* (`.github/workflows/windows.yml`). El instalador `.exe` queda 7 días como artefacto de esa corrida; si se llena `release` con una etiqueta, además se sube a ese release (también lo hace solo al empujar una etiqueta `v*`). Corre solo cuando se pide, porque tarda ~30 min y en un repo privado los minutos de Windows cuentan doble.
+
+El instalador `.exe` está en español, no pide contraseña de administrador (se instala para el usuario de Windows, en `%LOCALAPPDATA%`) y al final ofrece el acceso directo en el escritorio (`bundle.windows.nsis` en `tauri.conf.json`).
 
 Al instalar y usar la app en Windows:
 

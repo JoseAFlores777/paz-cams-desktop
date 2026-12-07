@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Tauri mezcla estas claves con el Info.plist que genera para la app de Mac.
+  Desde macOS 15 la app pide permiso para la red local la primera vez: sin
+  él no ve las cámaras. Este es el texto que muestra esa ventana.
+-->
+<plist version="1.0">
+<dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>El Calvario Studio necesita la red local para ver y mover las cámaras de la iglesia.</string>
+</dict>
+</plist>

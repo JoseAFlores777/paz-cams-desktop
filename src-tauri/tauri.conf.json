@@ -67,7 +67,19 @@
     },
     "category": "Utility",
     "shortDescription": "Gestión de cámaras PTZOptics",
-    "longDescription": "Plataforma local de gestión de cámaras PTZOptics con detección de personas por IA y seguimiento automático, para la Iglesia Bautista El Calvario."
+    "longDescription": "Plataforma local de gestión de cámaras PTZOptics con detección de personas por IA y seguimiento automático, para la Iglesia Bautista El Calvario.",
+    "publisher": "Iglesia Bautista El Calvario",
+    "copyright": "© 2026 Iglesia Bautista El Calvario",
+    "windows": {
+      "nsis": {
+        "languages": ["Spanish"],
+        "displayLanguageSelector": false,
+        "installMode": "currentUser"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "14.0"
+    }
   },
   "plugins": {}
 }

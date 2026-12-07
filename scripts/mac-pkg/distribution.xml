@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Pasos del instalador de Mac (lo arma scripts/build-mac.sh; @VERSION@ se
+  reemplaza al armarlo). Sin «Personalizar» ni elegir disco: Bienvenida,
+  Instalar y Listo.
+-->
+<installer-gui-script minSpecVersion="2">
+  <title>El Calvario Studio</title>
+  <welcome file="welcome.html" mime-type="text/html"/>
+  <conclusion file="conclusion.html" mime-type="text/html"/>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+  <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+  <volume-check>
+    <allowed-os-versions>
+      <os-version min="14.0"/>
+    </allowed-os-versions>
+  </volume-check>
+  <choices-outline>
+    <line choice="default">
+      <line choice="app"/>
+    </line>
+  </choices-outline>
+  <choice id="default"/>
+  <choice id="app" visible="false">
+    <pkg-ref id="hn.pazopticas.cams.app"/>
+  </choice>
+  <pkg-ref id="hn.pazopticas.cams.app" version="@VERSION@" onConclusion="none">app.pkg</pkg-ref>
+</installer-gui-script>

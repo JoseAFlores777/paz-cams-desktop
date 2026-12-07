@@ -34,6 +34,9 @@ cd src-tauri/sidecar/tracker && .venv/bin/python -m unittest test_look test_show
 cd src-tauri/sidecar/tracker && ./build.sh   # PyInstaller del detector, en carpeta → src-tauri/sidecar/tracker-dist/ (~5-10 min, ~780 MB)
 src-tauri/sidecar/tracker-dist/tracker --check --model src-tauri/sidecar/yolov8n.pt   # prueba el detector empaquetado, sin cámara
 
+# Mac: el instalador .pkg que se reparte (bundle/pkg/), con lo que falte
+./scripts/build-mac.sh
+
 # Windows (PowerShell): todo lo anterior y los instaladores, de una vez
 powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 ```
@@ -103,6 +106,13 @@ Al tocar `requirements.txt`, `build.sh` o `build.ps1`, prueba el ejecutable empa
 - `build.ps1` es `build.sh` para Windows. Además desinstala `opencv-python` (lo arrastra ultralytics y pisa la carpeta `cv2` del headless) y termina con `tracker --check`.
 - En Windows `terminate` usa `taskkill /T /F` con `CREATE_NO_WINDOW`; sin esa bandera se ve una consola negra un instante. Lo que se lanza con el plugin shell ya la trae.
 - El torch de PyPI para Windows es solo CPU. `build.ps1 -TorchIndexUrl ...` instala el de CUDA.
+
+### Releases
+
+- Lo que se reparte: `El-Calvario-Studio-<versión>-mac.pkg` (de `scripts/build-mac.sh`) y `El-Calvario-Studio-<versión>-windows.exe` (NSIS, del workflow). Los pasos están en el README, «Publicar una versión»; la guía para usuarios es `INSTALAR.md`.
+- Mac: `.pkg` y no `.dmg` porque lo que instala Installer no queda en cuarentena (sin firma, con el `.dmg` macOS revisaría la app descargada). `build-mac.sh` pone `BundleIsRelocatable` en NO: si no, con otra copia de la app en el disco (las de `target/`), Installer actualiza esa en vez de dejarla en Aplicaciones. `distribution.xml` limita a arm64 y macOS 14 (el wheel de torch 2.15 es `macosx_14_0_arm64`; `minimumSystemVersion` en `tauri.conf.json` dice lo mismo). `src-tauri/Info.plist` (Tauri lo mezcla con el suyo) trae `NSLocalNetworkUsageDescription`: el texto del permiso de red local de macOS 15.
+- Windows: NSIS en español, `installMode` `currentUser` (sin UAC). Sin firma de código: SmartScreen avisa y se sigue con «Más información → Ejecutar de todas formas».
+- El repo es privado: los releases solo los ve quien tiene acceso.
 
 ## Cuando edites algo común
 
