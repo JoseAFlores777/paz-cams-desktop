@@ -31,6 +31,10 @@ chrono = { version = "0.4", features = ["serde"] }
 once_cell = "1.20"
 parking_lot = "0.12"
 
+[target.'cfg(unix)'.dependencies]
+# Para mandar SIGTERM al tracker (ver tracker.rs::terminate).
+libc = "0.2"
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]

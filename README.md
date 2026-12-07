@@ -100,7 +100,9 @@ paz-cams-desktop/
 │
 └── scripts/
     ├── fetch-go2rtc.sh         # Descarga binario go2rtc para tu OS
-    └── fetch-go2rtc.ps1        # Misma cosa para Windows
+    ├── fetch-go2rtc.ps1        # Misma cosa para Windows
+    ├── fetch-model.sh          # Descarga el modelo YOLOv8n (yolov8n.pt)
+    └── fetch-model.ps1         # Misma cosa para Windows
 ```
 
 ## Setup
@@ -142,9 +144,21 @@ cd src-tauri/sidecar/tracker
 cd ../../..
 ```
 
-El script crea un venv, instala `opencv-python-headless` + `ultralytics`, y empaqueta todo con PyInstaller en `src-tauri/sidecar/tracker-<target-triple>(.exe)`. El primer build descarga el modelo YOLOv8n (~6 MB) y lo embebe.
+El script crea un venv, instala `opencv-python-headless` + `ultralytics`, y empaqueta todo con PyInstaller en `src-tauri/sidecar/tracker-<target-triple>(.exe)`. El modelo **no** va dentro de este binario: se descarga en el paso siguiente.
 
-> Esto tarda 5-10 min y produce un binario de ~150 MB. Es el tamaño justo de OpenCV + PyTorch + el modelo. Es lo que pesa la IA.
+> Esto tarda 5-10 min y produce un binario de ~220 MB. Es el tamaño de OpenCV + PyTorch. Es lo que pesa la IA.
+
+### 3b. Descargar el modelo de detección
+
+```bash
+# Linux/Mac
+./scripts/fetch-model.sh
+
+# Windows (PowerShell)
+.\scripts\fetch-model.ps1
+```
+
+Descarga `yolov8n.pt` (~6 MB) en `src-tauri/sidecar/` y comprueba su SHA-256. Tauri lo empaqueta como recurso de la app y Rust se lo pasa al tracker con `--model`. Sin él, la compilación falla; antes el tracker intentaba bajarlo de internet al arrancar y se cerraba sin detectar nada.
 
 ### 4. Desarrollo
 
@@ -223,7 +237,9 @@ Si usas el Stream 2 para tracking, ajusta el `rtsp_path` a `/2` para esa cámara
 - Prueba un comando manual: `echo -ne '\x81\x01\x06\x04\xff' | nc -u -w1 192.168.1.100 1259` debe llevar la cámara a home.
 
 **El tracking IA no inicia**:
-- Verifica que el binario sidecar existe: `ls src-tauri/sidecar/tracker-*`
+- El error aparece en la tarjeta "Detección IA" de la cámara.
+- Verifica que el binario sidecar y el modelo existen: `ls src-tauri/sidecar/tracker-* src-tauri/sidecar/yolov8n.pt`
+- El detector tarda cerca de un minuto en arrancar ("Iniciando el detector..."): PyInstaller desempaqueta ~220 MB cada vez.
 - Mira los logs de la app: en dev, la consola muestra `[tracker:slug] ...` con stderr del Python.
 - Si dice "Falta ultralytics", el build de PyInstaller falló — repítelo.
 

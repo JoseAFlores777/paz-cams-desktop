@@ -72,6 +72,9 @@ input, select { font-family: inherit; }
 }
 .muted { color: #6b7280; }
 .small { font-size: 12px; }
+.tracker-status { margin: 8px 0 0; color: #9ca3af; }
+.tracker-status--ok { color: #34d399; }
+.tracker-status--error { color: #f87171; }
 code {
   background: #161b22;
   padding: 2px 6px;

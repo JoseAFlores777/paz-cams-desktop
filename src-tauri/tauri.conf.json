@@ -60,7 +60,9 @@
       "icons/icon.ico"
     ],
     "externalBin": ["sidecar/tracker", "sidecar/go2rtc"],
-    "resources": [],
+    "resources": {
+      "sidecar/yolov8n.pt": "yolov8n.pt"
+    },
     "category": "Utility",
     "shortDescription": "Gestión de cámaras PTZOptics",
     "longDescription": "Plataforma local de gestión de cámaras PTZOptics con detección de personas/objetos por IA y auto-tracking, para Paz Ópticas."

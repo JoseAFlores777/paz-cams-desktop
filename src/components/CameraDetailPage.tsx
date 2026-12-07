@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { api } from "../lib/api";
-import type { Camera, CameraPreset, PtzDirection } from "../types";
+import type { Camera, CameraPreset, PtzDirection, TrackerMessage } from "../types";
 import { PtzJoystick } from "./PtzJoystick";
-import { useCameraTrackerState } from "../hooks/useTrackerEvents";
+import { useCameraTrackerState, useTrackerEvents } from "../hooks/useTrackerEvents";
 import { WebRtcPlayer } from "./WebRtcPlayer";
 
 export function CameraDetailPage() {
@@ -11,6 +11,10 @@ export function CameraDetailPage() {
   const [camera, setCamera] = useState<Camera | null>(null);
   const [presets, setPresets] = useState<CameraPreset[]>([]);
   const [trackerOn, setTrackerOn] = useState(false);
+  // El tracker tarda unos segundos en cargar el modelo y abrir el RTSP:
+  // "started" llega cuando ya está detectando.
+  const [trackerReady, setTrackerReady] = useState(false);
+  const [trackerError, setTrackerError] = useState<string | null>(null);
   const [showPresetModal, setShowPresetModal] = useState(false);
   const [newPresetNum, setNewPresetNum] = useState(1);
   const [newPresetName, setNewPresetName] = useState("");
@@ -22,8 +26,29 @@ export function CameraDetailPage() {
     if (!id) return;
     api.getCamera(id).then((c) => c && setCamera(c));
     api.listPresets(id).then(setPresets);
-    api.isTrackerRunning(id).then(setTrackerOn);
+    api.isTrackerRunning(id).then((running) => {
+      setTrackerOn(running);
+      setTrackerReady(running);
+    });
   }, [id]);
+
+  const slug = camera?.slug;
+  const onTrackerEvent = useCallback(
+    (msg: TrackerMessage) => {
+      if (msg.camera_slug !== slug) return;
+      if (msg.type === "started" || msg.type === "detection") {
+        setTrackerReady(true);
+        setTrackerError(null);
+      } else if (msg.type === "error") {
+        setTrackerError(msg.message);
+      } else if (msg.type === "stopped") {
+        setTrackerOn(false);
+        setTrackerReady(false);
+      }
+    },
+    [slug],
+  );
+  useTrackerEvents(onTrackerEvent);
 
   const handleMove = useCallback(
     (direction: PtzDirection | null, panSpeed: number, tiltSpeed: number) => {
@@ -49,9 +74,16 @@ export function CameraDetailPage() {
     if (trackerOn) {
       await api.stopTracker(camera.id);
       setTrackerOn(false);
+      setTrackerReady(false);
     } else {
-      await api.startTracker(camera.id);
-      setTrackerOn(true);
+      setTrackerError(null);
+      setTrackerReady(false);
+      try {
+        await api.startTracker(camera.id);
+        setTrackerOn(true);
+      } catch (e) {
+        setTrackerError(String(e));
+      }
     }
   };
 
@@ -108,9 +140,19 @@ export function CameraDetailPage() {
             >
               {trackerOn ? "■ Detener tracking" : "▶ Iniciar tracking"}
             </button>
+            {trackerOn && !trackerError && (
+              <p className={`small tracker-status${trackerReady ? " tracker-status--ok" : ""}`}>
+                {trackerReady ? "● Detector activo" : "Iniciando el detector..."}
+              </p>
+            )}
+            {trackerError && (
+              <p className="small tracker-status tracker-status--error">⚠ {trackerError}</p>
+            )}
             <p className="muted small">
               Detecta personas y objetos.
-              {camera.tracking_enabled && " Auto-tracking activo: la cámara seguirá al sujeto."}
+              {camera.tracking_enabled
+                ? " Auto-tracking activo: la cámara seguirá al sujeto."
+                : " La cámara no se moverá sola: activa el auto-tracking de esta cámara en Configuración."}
             </p>
           </section>
 
