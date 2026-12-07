@@ -1,0 +1,55 @@
+# Compila Paz Cams para Windows de punta a punta: go2rtc, el modelo, el
+# detector y los instaladores. Lo mismo corre en GitHub Actions
+# (.github/workflows/windows.yml).
+#
+# Requisitos y pasos: README, sección "Compilar en Windows".
+#
+# Uso, desde PowerShell en la carpeta del proyecto:
+#   powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
+#
+# Instaladores al terminar: src-tauri\target\release\bundle\nsis\*.exe (el de
+# siempre: Siguiente, Siguiente) y bundle\msi\*.msi (para instalar en varias
+# computadoras a la vez).
+param(
+  [string]$Python = "python",
+  [string]$TorchIndexUrl = "",
+  [string]$Bundles = "nsis,msi"
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $PSScriptRoot
+Set-Location $Root
+
+function Assert-Command([string]$Name, [string]$Hint) {
+  $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+  # Sin Python instalado, Windows trae un "python.exe" que solo abre la
+  # Microsoft Store.
+  if (-not $cmd -or $cmd.Source -like "*\WindowsApps\*") {
+    throw "Falta $Name. $Hint"
+  }
+}
+
+function Invoke-Checked([scriptblock]$Block, [string]$What) {
+  # Un .ps1 que termina sin "exit" no toca el código: se parte de 0.
+  $global:LASTEXITCODE = 0
+  & $Block
+  if ($LASTEXITCODE -ne 0) { throw "Falló: $What (código $LASTEXITCODE)" }
+}
+
+Assert-Command "node" "Instale Node.js 20 o más nuevo: https://nodejs.org"
+Assert-Command "cargo" "Instale Rust desde https://rustup.rs y acepte las herramientas de compilación de Visual Studio."
+Assert-Command $Python "Instale Python 3.12 desde https://www.python.org/downloads/ y marque 'Add python.exe to PATH'."
+
+Write-Host "==> go2rtc y el modelo"
+Invoke-Checked { & (Join-Path $PSScriptRoot "fetch-go2rtc.ps1") } "fetch-go2rtc.ps1"
+Invoke-Checked { & (Join-Path $PSScriptRoot "fetch-model.ps1") } "fetch-model.ps1"
+
+Write-Host "==> Detector"
+& (Join-Path $Root "src-tauri\sidecar\tracker\build.ps1") -Python $Python -TorchIndexUrl $TorchIndexUrl
+
+Write-Host "==> Interfaz y app"
+Invoke-Checked { npm ci } "npm ci"
+Invoke-Checked { npx tauri build --bundles $Bundles } "tauri build"
+
+Write-Host ""
+Write-Host "Listo. Instaladores en src-tauri\target\release\bundle\"

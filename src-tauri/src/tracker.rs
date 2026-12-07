@@ -131,7 +131,7 @@ impl TrackerManager {
             .context("No se pudo ubicar la carpeta de recursos de la app")?;
         if !model.exists() {
             anyhow::bail!(
-                "Falta el modelo de detección en {}. Corre scripts/fetch-model.sh y vuelve a compilar.",
+                "Falta el modelo de detección en {}. Corre scripts/fetch-model.sh (fetch-model.ps1 en Windows) y vuelve a compilar.",
                 model.display()
             );
         }
@@ -154,7 +154,7 @@ impl TrackerManager {
             .context("No se pudo ubicar la carpeta de recursos de la app")?;
         if !exe.exists() {
             anyhow::bail!(
-                "Falta el detector en {}. Corre src-tauri/sidecar/tracker/build.sh y vuelve a compilar.",
+                "Falta el detector en {}. Corre src-tauri/sidecar/tracker/build.sh (build.ps1 en Windows) y vuelve a compilar.",
                 exe.display()
             );
         }
@@ -349,8 +349,12 @@ async fn terminate(child: CommandChild) {
 /// En Windows no hay SIGTERM: taskkill /T cierra el lanzador y sus hijos.
 #[cfg(windows)]
 async fn terminate(child: CommandChild) {
+    use std::os::windows::process::CommandExt;
+    // Sin esto taskkill abre una consola negra por un instante.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = std::process::Command::new("taskkill")
         .args(["/PID", &child.pid().to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
     let _ = child.kill();
 }

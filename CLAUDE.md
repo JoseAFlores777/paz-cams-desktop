@@ -25,10 +25,17 @@ npm run build      # tsc + vite build, valida types
 cd src-tauri && cargo test
 cargo test pan_tilt   # un test específico
 
+# Tests del detector: la ropa que anota y qué cajas salen (con el venv del detector)
+cd src-tauri/sidecar/tracker && .venv/bin/python -m unittest test_look test_shown -v
+
 # Sidecars (no son JS — se descargan/empaquetan aparte)
 ./scripts/fetch-go2rtc.sh                    # binario go2rtc en src-tauri/sidecar/
 ./scripts/fetch-model.sh                     # modelo yolov8n.pt en src-tauri/sidecar/ (recurso de la app)
 cd src-tauri/sidecar/tracker && ./build.sh   # PyInstaller del detector, en carpeta → src-tauri/sidecar/tracker-dist/ (~5-10 min, ~860 MB)
+src-tauri/sidecar/tracker-dist/tracker --check --model src-tauri/sidecar/yolov8n.pt   # prueba el detector empaquetado, sin cámara
+
+# Windows (PowerShell): todo lo anterior y los instaladores, de una vez
+powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 ```
 
 Antes de `tauri:dev` por primera vez tienen que existir el sidecar `src-tauri/sidecar/go2rtc-<target-triple>(.exe)`, la carpeta del detector `src-tauri/sidecar/tracker-dist/` y el modelo `src-tauri/sidecar/yolov8n.pt`. Los dos últimos están en `bundle.resources`: si faltan, Tauri falla al compilar. Dentro de la app la carpeta se llama `detector/` y no `tracker/`: un archivo viejo `target/debug/tracker` (del sidecar de un solo archivo que había antes) chocaba con ese nombre y rompía el build con "Not a directory".
@@ -82,6 +89,13 @@ Al tocar `requirements.txt` o `build.sh`, prueba el ejecutable empaquetado (`tra
 - **go2rtc** es un sidecar de Tauri: archivo **`go2rtc-<target-triple>(.exe)`** en `bundle.externalBin`, lanzado con `app.shell().sidecar("go2rtc")`.
 - **El detector no**: es una carpeta (`--onedir`) en `bundle.resources` (`sidecar/tracker-dist` → `detector`). Tauri copia los symlinks de archivo como archivos reales (~600 MB duplicados: la app pesa ~1.45 GB) y omite los symlinks de carpeta; el detector funciona igual.
 - Rust lanza ambos desde su propio código, que no pasa por los permisos de `src-tauri/capabilities/default.json` (ahí solo está `core:default`).
+
+### Windows
+
+- No se puede compilar para Windows desde la Mac (el detector es PyInstaller y Rust está sin targets de Windows): se compila en una PC con `scripts/build-windows.ps1` o en GitHub con `.github/workflows/windows.yml`, que corre ese mismo script y solo se lanza a mano (*Run workflow*) o con una etiqueta `v*`.
+- `build.ps1` es `build.sh` para Windows. Además desinstala `opencv-python` (lo arrastra ultralytics y pisa la carpeta `cv2` del headless) y termina con `tracker --check`.
+- En Windows `terminate` usa `taskkill /T /F` con `CREATE_NO_WINDOW`; sin esa bandera se ve una consola negra un instante. Lo que se lanza con el plugin shell ya la trae.
+- El torch de PyPI para Windows es solo CPU. `build.ps1 -TorchIndexUrl ...` instala el de CUDA.
 
 ## Cuando edites algo común
 

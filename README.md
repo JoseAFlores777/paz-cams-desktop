@@ -153,7 +153,13 @@ Dos detalles que el script ya resuelve, por si alguien lo toca:
 - torchvision carga sus bibliotecas nativas (`_C_stable.so`, con el `nms` que usa YOLO) por ruta, y PyInstaller no las recoge solo. `build.sh` las agrega a mano. Si faltan, el detector arranca pero falla en cada cuadro con `operator torchvision::nms does not exist`. Por eso `torch` y `torchvision` van fijados: si se suben, hay que probar el ejecutable empaquetado, no solo el venv.
 - PyInstaller le da a matplotlib (lo importa ultralytics) una carpeta temporal nueva en cada arranque y reconstruye su caché de fuentes cada vez (~10 s). `tracker.py` la fija en la carpeta de datos de la app cuando corre empaquetado.
 
-`build.sh` es para Mac y Linux.
+`build.sh` es para Mac y Linux. En Windows es `build.ps1`, que hace lo mismo y al final prueba el detector empaquetado:
+
+```powershell
+.\src-tauri\sidecar\tracker\build.ps1
+```
+
+La prueba es `tracker --check --model <ruta a yolov8n.pt>`: sin cámara, analiza dos cuadros vacíos y falla si al empaquetado le faltó el `nms` de torchvision o `lap`. Sirve igual en Mac después de `build.sh`.
 
 ### 3b. Descargar el modelo de detección
 
@@ -186,6 +192,34 @@ Produce instaladores en `src-tauri/target/release/bundle/`:
 - Windows: `.msi` y `.exe` (NSIS)
 - Mac: `.dmg`
 - Linux: `.AppImage` y `.deb`
+
+### 6. Compilar en Windows
+
+Un solo script hace los pasos 2, 3, 3b y 5. En una PC con Windows 10 u 11:
+
+1. Instalar:
+   - **Node.js** 20 o más nuevo ([nodejs.org](https://nodejs.org)).
+   - **Rust** ([rustup.rs](https://rustup.rs)). Cuando lo pida, aceptar las herramientas de compilación de Visual Studio (C++).
+   - **Python 3.12** ([python.org](https://www.python.org/downloads/)), marcando *Add python.exe to PATH*.
+2. Abrir PowerShell en la carpeta del proyecto y correr:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
+   ```
+
+   Tarda unos 30 min la primera vez. Si Python no está en el PATH: `-Python "C:\ruta\python.exe"`.
+3. Los instaladores quedan en `src-tauri\target\release\bundle\`:
+   - `nsis\Paz Cams_<versión>_x64-setup.exe`: el de siempre (Siguiente, Siguiente).
+   - `msi\Paz Cams_<versión>_x64_en-US.msi`: para instalar en varias computadoras.
+
+**Sin una PC con Windows**, lo compila GitHub: en el repo, *Actions → Windows → Run workflow* (`.github/workflows/windows.yml`). El instalador `.exe` queda 7 días como artefacto de esa corrida. Corre solo cuando se pide, porque tarda ~30 min y en un repo privado los minutos de Windows cuentan doble.
+
+Al instalar y usar la app en Windows:
+
+- **«Windows protegió su PC»**: el instalador no está firmado. *Más información → Ejecutar de todas formas*.
+- **Firewall**: la primera vez Windows pregunta por `go2rtc` y por `Paz Cams`. Elegir **Permitir** en redes privadas. La red de la iglesia tiene que estar marcada como **privada** en Windows: en una red pública el firewall corta la búsqueda de cámaras.
+- **Detector**: en Windows usa el procesador, salvo que se compile con CUDA para una tarjeta NVIDIA (`-TorchIndexUrl`, ver `build.ps1`). Con el stream `/2` (640×360), `yolov8n` alcanza en una laptop de los últimos años.
+- La app necesita **WebView2**, que ya viene en Windows 10 y 11. El instalador lo baja si falta.
 
 ## Primer uso
 
