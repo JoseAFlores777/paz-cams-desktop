@@ -25,7 +25,7 @@ Todo corre **localmente** en una sola máquina conectada a la LAN de las cámara
 │           │                           │                 │
 │  ┌────────▼─────────┐    ┌────────────▼──────────────┐  │
 │  │ go2rtc sidecar   │    │ Detector Python           │  │
-│  │ (Go, ~17 MB)     │    │ (PyInstaller, ~860 MB)    │  │
+│  │ (Go, ~17 MB)     │    │ (PyInstaller, ~780 MB)    │  │
 │  │ RTSP → WebRTC    │    │ OpenCV + YOLOv8           │  │
 │  │ localhost:1984   │    │ Número por persona        │  │
 │  └────────┬─────────┘    └────────────┬──────────────┘  │
@@ -99,7 +99,8 @@ paz-cams-desktop/
 │       └── tracker/
 │           ├── tracker.py      # YOLOv8 + BoT-SORT: cajas con número por persona
 │           ├── requirements.txt
-│           └── build.sh        # Empaqueta en carpeta con PyInstaller (→ ../tracker-dist)
+│           ├── build.sh        # Empaqueta en carpeta con PyInstaller (→ ../tracker-dist)
+│           └── aplanar_symlinks.py  # Quita los symlinks de esa carpeta (Mac)
 │
 └── scripts/
     ├── fetch-go2rtc.sh         # Descarga binario go2rtc para tu OS
@@ -149,14 +150,16 @@ cd ../../..
 
 El script crea un venv limpio, instala las versiones fijadas en `requirements.txt` (ultralytics, PyTorch, torchvision, OpenCV, `lap`) y empaqueta todo con PyInstaller **en carpeta** (`--onedir`) en `src-tauri/sidecar/tracker-dist/`. Tauri copia esa carpeta dentro de la app como `detector/` y Rust lanza `detector/tracker` desde ahí. El modelo **no** va dentro: se descarga en el paso siguiente.
 
-> Tarda 5-10 min y la carpeta pesa ~860 MB (PyTorch y OpenCV). Va en carpeta y no en un solo archivo porque un solo archivo se desempaqueta en cada arranque: el detector tardaba ~50 s en estar listo. En carpeta arranca en ~4 s.
+> Tarda 5-10 min y la carpeta pesa ~780 MB (PyTorch y OpenCV; `libtorch_cpu` sola son 420 MB). Va en carpeta y no en un solo archivo porque un solo archivo se desempaqueta en cada arranque: el detector tardaba ~50 s en estar listo. En carpeta arranca en ~4 s. La app de Mac completa pesa ~850 MB.
 
-Dos detalles que el script ya resuelve, por si alguien lo toca:
+Detalles que el script ya resuelve, por si alguien lo toca:
 
 - torchvision carga sus bibliotecas nativas (`_C_stable.so`, con el `nms` que usa YOLO) por ruta, y PyInstaller no las recoge solo. `build.sh` las agrega a mano. Si faltan, el detector arranca pero falla en cada cuadro con `operator torchvision::nms does not exist`. Por eso `torch` y `torchvision` van fijados: si se suben, hay que probar el ejecutable empaquetado, no solo el venv.
 - PyInstaller le da a matplotlib (lo importa ultralytics) una carpeta temporal nueva en cada arranque y reconstruye su caché de fuentes cada vez (~10 s). `tracker.py` la fija en la carpeta de datos de la app cuando corre empaquetado.
+- PyInstaller deja la carpeta llena de symlinks (por cada biblioteca de torch, OpenCV, numpy… uno con su nombre en `_internal/`) y Tauri, al meterla en la app, los copia como archivos: la app pesaba ~1.45 GB, con ~570 MB repetidos. `aplanar_symlinks.py` deja una sola copia de cada biblioteca donde la busca el sistema, corrige su ruta de búsqueda (`LC_RPATH`), la vuelve a firmar y revisa que todas las dependencias se encuentren; si falta una, `build.sh` falla.
+- ultralytics instala `opencv-python` además del `opencv-python-headless` de `requirements.txt`, y los dos comparten la carpeta `cv2/`. `build.sh` desinstala el que sobra para que no viajen las bibliotecas de los dos.
 
-`build.sh` es para Mac y Linux. En Windows es `build.ps1`, que hace lo mismo y al final prueba el detector empaquetado:
+`build.sh` es para Mac y Linux; el paso de los symlinks solo corre en Mac (es el único sistema donde se probó). En Windows es `build.ps1`, que hace lo mismo y al final prueba el detector empaquetado:
 
 ```powershell
 .\src-tauri\sidecar\tracker\build.ps1

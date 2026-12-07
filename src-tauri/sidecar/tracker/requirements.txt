@@ -1,8 +1,11 @@
 # Sidecar de detección IA + seguimiento
 # Python 3.11+ recomendado
 
-# OpenCV con FFmpeg para RTSP (versión headless: no instala Qt, ahorra ~150MB)
-opencv-python-headless==4.10.0.84
+# OpenCV con FFmpeg para RTSP (versión headless: sin interfaz gráfica).
+# ultralytics arrastra además opencv-python; build.sh lo desinstala para que
+# no queden dos OpenCV en el ejecutable. 4.11.0.86 es la versión que de hecho
+# corría el detector hasta ahora (el módulo de opencv-python pisaba al headless).
+opencv-python-headless==4.11.0.86
 
 # Inferencia YOLOv8. El modelo (yolov8n.pt) no se descarga aquí: lo baja
 # scripts/fetch-model.sh y Rust lo pasa con --model.

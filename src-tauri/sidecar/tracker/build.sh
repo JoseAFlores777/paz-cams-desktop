@@ -26,6 +26,16 @@ pip install --upgrade pip
 pip install -r requirements.txt
 pip install pyinstaller
 
+# ultralytics pide opencv-python (la versión con interfaz gráfica) y pip lo
+# instala junto al opencv-python-headless de requirements.txt. Los dos
+# escriben en la misma carpeta cv2/: queda el módulo de uno, más las
+# bibliotecas de ambos (dos FFmpeg, el SDK de Orbbec), ~60 MB que nadie
+# carga. Se quita el que sobra y se reinstala el headless, porque al
+# desinstalar el otro se borran archivos que comparten.
+OPENCV_HEADLESS="$(grep -E '^opencv-python-headless==' requirements.txt)"
+pip uninstall -y opencv-python
+pip install --force-reinstall --no-deps "$OPENCV_HEADLESS"
+
 echo "==> Empaquetando con PyInstaller"
 # torchvision carga sus operadores nativos (_C_stable.so, entre ellos el nms
 # que usa YOLO) por ruta y no con import, y el hook de PyInstaller no los
@@ -55,6 +65,20 @@ pyinstaller \
 
 rm -rf ../tracker-dist
 mv dist/tracker ../tracker-dist
+
+echo "==> Quitando lo que el detector no usa"
+# Clasificadores Haar de OpenCV (~9 MB): usamos YOLO.
+rm -f ../tracker-dist/_internal/cv2/data/*.xml
+# Compilador de protobuf que trae torch (~8 MB): no se usa al correr. El
+# torch_shm_manager de al lado se queda: torch lo busca al importarse.
+rm -f ../tracker-dist/_internal/torch/bin/protoc*
+
+if [ "$(uname)" = "Darwin" ]; then
+  echo "==> Quitando los symlinks (Tauri los copiaría como archivos)"
+  # Ver aplanar_symlinks.py: con ellos la app pesaba ~1.45 GB.
+  # Solo está probado en Mac (reescribe rpaths de Mach-O con install_name_tool).
+  python aplanar_symlinks.py ../tracker-dist
+fi
 
 echo "==> Listo: ../tracker-dist/"
 echo "Tauri la incluirá al ejecutar 'npm run tauri build'."
