@@ -91,15 +91,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
-                if let Some(tracker) = window.try_state::<TrackerManager>() {
-                    let tm = (*tracker).clone();
-                    tauri::async_runtime::block_on(async move {
-                        tm.stop_all().await;
-                    });
-                }
-                if let Some(go2rtc) = window.try_state::<Go2rtcManager>() {
-                    go2rtc.stop();
-                }
+                stop_sidecars(window.app_handle());
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -126,6 +118,27 @@ pub fn run() {
             commands::list_events,
             commands::discover_cameras,
         ])
-        .run(tauri::generate_context!())
-        .expect("error al iniciar la aplicación");
+        .build(tauri::generate_context!())
+        .expect("error al iniciar la aplicación")
+        .run(|app, event| {
+            // Cmd+Q (y "Salir" del menú o del Dock) cierra la app sin pasar
+            // por CloseRequested de la ventana: sin esto go2rtc quedaba vivo.
+            if let tauri::RunEvent::Exit = event {
+                stop_sidecars(app);
+            }
+        });
+}
+
+/// Detiene los trackers y go2rtc. Se puede llamar más de una vez: al cerrar
+/// la ventana y otra vez al salir, la segunda no encuentra nada que detener.
+fn stop_sidecars(app: &tauri::AppHandle) {
+    if let Some(tracker) = app.try_state::<TrackerManager>() {
+        let tm = (*tracker).clone();
+        tauri::async_runtime::block_on(async move {
+            tm.stop_all().await;
+        });
+    }
+    if let Some(go2rtc) = app.try_state::<Go2rtcManager>() {
+        go2rtc.stop();
+    }
 }

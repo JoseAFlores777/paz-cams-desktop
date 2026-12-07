@@ -49,7 +49,7 @@ React (WebView)  ──IPC──>  Rust (Tauri host)  ──spawn──>  go2rtc
 
 ### Backend Rust (`src-tauri/src/`)
 
-- **`lib.rs`** es el bootstrap: abre SQLite en app-data-dir, arranca `Go2rtcManager`, instancia `TrackerManager`, y lanza una task que conecta el bus broadcast del tracker → `AutoTracker` → comandos VISCA. Todo se gestiona vía `tauri::Manager::manage`.
+- **`lib.rs`** es el bootstrap: abre SQLite en app-data-dir, arranca `Go2rtcManager`, instancia `TrackerManager`, y lanza una task que conecta el bus broadcast del tracker → `AutoTracker` → comandos VISCA. Todo se gestiona vía `tauri::Manager::manage`. Los sidecars se detienen en `stop_sidecars`, que corre al cerrar la ventana y otra vez en `RunEvent::Exit`: Cmd+Q en Mac no pasa por `CloseRequested`, y sin el segundo go2rtc quedaba vivo. Si la app muere por un crash o un `kill`, go2rtc sí puede quedar huérfano.
 - **`commands.rs`**: superficie expuesta al frontend con `#[tauri::command]`. Todo lo que llame `invoke()` desde React entra por aquí. La lista canónica de comandos vive en `tauri::generate_handler![...]` al final de `lib.rs::run` — debe estar sincronizada con `src/lib/api.ts`.
 - **`db.rs`**: SQLite con `rusqlite` (bundled, sin libsqlite del sistema). Tres tablas: `cameras`, `camera_presets`, `detection_events`. La conexión está envuelta en `Arc<Mutex<Connection>>` y `Db` es `Clone` cheap. La DB se crea sola al primer arranque en `app_data_dir/paz-cams.db`.
 - **`visca.rs`** + **`visca_client.rs`**: builders puros de bytes VISCA y cliente UDP async. Los tests en `visca.rs` validan cada comando byte-por-byte contra la spec oficial de PTZOptics — **si tocas estos bytes, los tests son tu contrato con el hardware**. PTZOptics usa siempre camera ID `0x81`. Pan speed clamp 1-24, tilt 1-20.
