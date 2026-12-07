@@ -3,11 +3,13 @@ import { api } from "../lib/api";
 import { labelOf } from "../lib/labels";
 import type { Camera, DetectionEvent, TrackerMessage } from "../types";
 import { useTrackerEvents } from "../hooks/useTrackerEvents";
+import { Modal } from "./Modal";
+import { Icon } from "./Icon";
 
 const LIMIT = 200;
 /** Detecciones de lo mismo en la misma cámara con menos de esto entre una y
- *  otra van en una sola fila: alguien que entra y sale del cuadro no llena
- *  la lista. */
+ *  otra van en una sola fila. La app ya las junta al guardarlas
+ *  (`VISIT_GAP_SECS` en `tracker.rs`); esto junta las que se guardaron antes. */
 const SAME_VISIT_MS = 60_000;
 
 interface Visit {
@@ -16,7 +18,16 @@ interface Visit {
   label: string;
   first: Date;
   last: Date;
-  count: number;
+}
+
+/** Cuánto duró una visita, si fue más de un minuto. */
+function duration(v: Visit): string {
+  const min = Math.round((v.last.getTime() - v.first.getTime()) / 60_000);
+  if (min < 1) return "";
+  if (min < 60) return `${min} min`;
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return m ? `${h} h ${m} min` : `${h} h`;
 }
 
 const time = (d: Date) => d.toLocaleTimeString("es-HN", { hour: "numeric", minute: "2-digit" });
@@ -58,7 +69,6 @@ function groupByDay(events: DetectionEvent[]): { day: string; title: string; vis
       prev.first.getTime() - end.getTime() < SAME_VISIT_MS
     ) {
       prev.first = start;
-      prev.count += 1;
     } else {
       bucket.visits.push({
         key: ev.id,
@@ -66,7 +76,6 @@ function groupByDay(events: DetectionEvent[]): { day: string; title: string; vis
         label: ev.label,
         first: start,
         last: end,
-        count: 1,
       });
     }
   }
@@ -78,6 +87,8 @@ export function EventsPage() {
   const [cameras, setCameras] = useState<Camera[]>([]);
   const [filterCam, setFilterCam] = useState("");
   const [error, setError] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearError, setClearError] = useState<string | null>(null);
 
   const reload = useCallback(() => {
     api
@@ -116,6 +127,18 @@ export function EventsPage() {
   );
   useTrackerEvents(onTrackerEvent);
 
+  const clear = async () => {
+    setClearError(null);
+    try {
+      await api.clearEvents();
+      setConfirmClear(false);
+      reload();
+    } catch (e) {
+      console.error(e);
+      setClearError(`No se pudo borrar. ${String(e)}`);
+    }
+  };
+
   const names = useMemo(() => new Map(cameras.map((c) => [c.slug, c.name])), [cameras]);
   const days = useMemo(() => groupByDay(events ?? []), [events]);
 
@@ -124,10 +147,10 @@ export function EventsPage() {
       <div className="page__header">
         <div className="page__title">
           <h2>Historial</h2>
-          <span className="page__subtitle">Lo que vio el detector (las últimas {LIMIT} veces)</span>
+          <span className="page__subtitle">Cuándo vio a alguien el detector</span>
         </div>
-        {cameras.length > 1 && (
-          <div className="filters">
+        <div className="page__actions">
+          {cameras.length > 1 && (
             <select
               value={filterCam}
               onChange={(e) => setFilterCam(e.target.value)}
@@ -140,9 +163,17 @@ export function EventsPage() {
                 </option>
               ))}
             </select>
-          </div>
-        )}
+          )}
+          {events !== null && events.length > 0 && (
+            <button className="btn btn--ghost btn--danger-hover" onClick={() => setConfirmClear(true)}>
+              <Icon name="trash" size={14} /> Borrar historial
+            </button>
+          )}
+        </div>
       </div>
+      <p className="hint privacy-note">
+        Solo se guarda la hora y la cámara: ni imágenes ni caras. Se borra solo a los 30 días.
+      </p>
 
       {error ? (
         <div className="page__empty">
@@ -174,9 +205,7 @@ export function EventsPage() {
                         {labelOf(v.label)}
                         {!filterCam && ` · ${names.get(v.camera) ?? "Cámara eliminada"}`}
                       </span>
-                      <span className="history-row__count">
-                        {v.count > 1 ? `${v.count} veces` : ""}
-                      </span>
+                      <span className="history-row__count">{duration(v)}</span>
                     </div>
                   );
                 })}
@@ -184,6 +213,26 @@ export function EventsPage() {
             </section>
           ))}
         </div>
+      )}
+
+      {confirmClear && (
+        <Modal
+          title="¿Borrar todo el historial?"
+          onClose={() => setConfirmClear(false)}
+          actions={
+            <>
+              <button className="btn" onClick={() => setConfirmClear(false)}>
+                Cancelar
+              </button>
+              <button className="btn btn--danger" onClick={clear}>
+                Borrar historial
+              </button>
+            </>
+          }
+        >
+          <p>Se borra de todas las cámaras y no se puede deshacer.</p>
+          {clearError && <p className="form-error">{clearError}</p>}
+        </Modal>
       )}
     </div>
   );

@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Paz Cams",
+  "productName": "El Calvario Studio",
   "version": "0.1.0",
   "identifier": "hn.pazopticas.cams",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Paz Cams",
+        "title": "El Calvario Studio",
         "width": 1280,
         "height": 800,
         "minWidth": 940,
@@ -67,7 +67,7 @@
     },
     "category": "Utility",
     "shortDescription": "Gestión de cámaras PTZOptics",
-    "longDescription": "Plataforma local de gestión de cámaras PTZOptics con detección de personas por IA y seguimiento automático."
+    "longDescription": "Plataforma local de gestión de cámaras PTZOptics con detección de personas por IA y seguimiento automático, para la Iglesia Bautista El Calvario."
   },
   "plugins": {}
 }

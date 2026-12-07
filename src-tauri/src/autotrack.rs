@@ -8,7 +8,8 @@
 //!   cámara no tiemble mientras la persona se mueve poco.
 //! - Si el número desaparece (alguien se cruzó, se agachó), esperar unos
 //!   segundos y aceptar un número nuevo que aparezca donde se le vio por
-//!   última vez.
+//!   última vez. Si desapareció saliendo por un costado del cuadro, girar
+//!   hacia ese lado para volver a encontrarla.
 //! - Si no vuelve, ir al preset de respaldo (el plano general) y soltar.
 //!
 //! El video llega ~0.4 s tarde: cuando el detector ve a la persona centrada,
@@ -28,7 +29,8 @@
 use crate::db::Camera;
 use crate::tracker::{TrackObject, TrackerMessage};
 use crate::visca::{
-    pan_tilt, pan_tilt_stop, parse_zoom_position, recall_preset, zoom_inquiry, PtzDirection,
+    pan_tilt, pan_tilt_stop, parse_zoom_position, preset_speed, recall_preset, zoom_inquiry,
+    PtzDirection, PRESET_SPEED_GENTLE,
 };
 use crate::visca_client;
 use serde::{Deserialize, Serialize};
@@ -59,6 +61,25 @@ const MAX_SPEED_TILT: u8 = 14;
 /// En las personas se apunta a la altura del pecho, no al centro de la caja:
 /// así la cabeza no queda cortada cuando la caja llega hasta los pies.
 const PERSON_AIM_Y: f32 = 0.3;
+/// Encuadre de la cabeza (José, 2026-12-07: con la persona cerca, el pecho
+/// quedaba dentro del cuadro guía y la cabeza fuera del cuadro). Lo de
+/// arriba de la caja de una persona no se deja más arriba de `HEAD_LINE`
+/// (fracción del cuadro, desde arriba): eso manda sobre el pecho y sobre el
+/// cuadro guía. Si queda más de `HEAD_SLACK` por encima, la cámara sube
+/// hasta dejarla a `HEAD_STOP` de la línea; y por el pecho nunca baja tanto
+/// como para pasarla por encima.
+const HEAD_LINE: f32 = 0.08;
+const HEAD_SLACK: f32 = 0.05;
+const HEAD_STOP: f32 = 0.01;
+/// Una caja que llega a esto del borde de arriba está cortada: el detector
+/// solo encierra lo que se ve, así que la cabeza está fuera y no se sabe
+/// cuánto. Se cuenta como si estuviera `HEAD_UNSEEN` por encima del borde
+/// (un tercio del cuadro: sube rápido y para cuando la ve; contando 0.1, en
+/// simulación tardaba hasta 2.8 s en mostrarla en vez de 1.6), y sin lo que
+/// camina (con la caja cortada, mientras la cámara sube parece que ella
+/// sube).
+const TOP_EDGE: f32 = 0.01;
+const HEAD_UNSEEN: f32 = 0.3;
 /// Mínimo entre dos órdenes de movimiento distintas (no saturar la cámara).
 const MIN_INTERVAL: Duration = Duration::from_millis(120);
 /// Se repite la misma orden cada tanto por si se perdió un paquete UDP.
@@ -67,6 +88,23 @@ const RESEND_EVERY: Duration = Duration::from_secs(1);
 const STOP_AFTER: Duration = Duration::from_millis(300);
 /// Sin verla este tiempo, se da por perdida.
 const LOST_AFTER: Duration = Duration::from_secs(4);
+/// Si dejó de verse tocando un costado del cuadro (a menos de esto del
+/// borde), o yendo hacia él tan rápido que lo tocaría en `EXIT_AHEAD`, salió
+/// por ahí: en vez de detenerse, la cámara sigue girando hacia ese lado para
+/// volver a meterla...
+const EXIT_EDGE: f32 = 0.04;
+const EXIT_AHEAD: Duration = Duration::from_millis(200);
+/// ...sin frenar, y al menos a lo que caminaba más esto (anchos de cuadro
+/// por segundo)...
+const SEARCH_SPEED: f32 = 0.6;
+/// ...hasta que, si siguió caminando como iba, ya habría quedado esto más
+/// allá del centro del cuadro guía. Si no, cuando el detector la viera volver
+/// (0.4 s tarde) la cámara ya la habría dejado atrás, del otro lado; y si
+/// solo la taparon junto al borde, giraría hasta perderla. Y a lo sumo
+/// `SEARCH_FOR` desde que dejó de verse: si no aparece, se detiene y la
+/// espera hasta `LOST_AFTER`, como cuando alguien la tapa.
+const SEARCH_PAST: f32 = 0.25;
+const SEARCH_FOR: Duration = Duration::from_secs(2);
 /// Para aceptar un número nuevo como la misma persona: tan cerca de donde se
 /// le vio por última vez (distancia entre centros, en fracción del cuadro)...
 const REACQUIRE_DISTANCE: f32 = 0.25;
@@ -91,6 +129,23 @@ const LOOK_CONFIRM: u32 = 6;
 /// (más que `REACQUIRE_DISTANCE`: puede reaparecer al otro lado de quien la
 /// tapó), no en cualquier parte del cuadro.
 const LOOK_DISTANCE: f32 = 0.5;
+/// Si se pierde y ya se conocía su ropa, el seguimiento no termina: la
+/// cámara va al plano seguro (o se queda quieta) y la espera. Se la vuelve
+/// a seguir sola cuando alguien con la caja al menos de este alto (fracción
+/// del cuadro; más chica, el torso son pocos píxeles y su color no dice
+/// nada)...
+const WAIT_MIN_HEIGHT: f32 = 0.12;
+/// ...se ve como ella (`LOOK_SAME`, con su ropa promediada en los cuadros en
+/// que no se tapa con nadie) desde hace al menos `REATTACH_AFTER` y en
+/// `REATTACH_MIN_FRAMES` cuadros, y nadie más se le parece (todos por
+/// debajo de `LOOK_DIFFERENT`): con dos trajes oscuros es mejor no seguir a
+/// nadie que seguir a otra persona al aire. Nunca alguien que se vio junto
+/// a ella.
+const REATTACH_AFTER: Duration = Duration::from_secs(1);
+const REATTACH_MIN_FRAMES: u32 = 6;
+/// Mientras se la espera, lo promediado de alguien que lleva esto sin verse
+/// se olvida.
+const WAIT_FORGET: Duration = Duration::from_secs(2);
 /// Dos cajas se tapan si comparten más que esto del área de la más chica:
 /// mientras se cruzan, la ropa de una se mezcla con la de la otra.
 const OVERLAP: f32 = 0.15;
@@ -183,12 +238,34 @@ const VELOCITY_WINDOW: Duration = Duration::from_millis(600);
 const VELOCITY_MIN_SAMPLES: usize = 6;
 const VELOCITY_MIN_SPAN: f32 = 0.3;
 const VELOCITY_RECENT: f32 = 0.25;
+/// Para acompañar a quien camina no sirve tomar siempre la más lenta: en
+/// tan pocos cuadros la caja ya tiembla ~0.05, y a quien caminaba despacio
+/// la daba por quieta uno de cada cinco cuadros. Ahí se mira el final de
+/// 0.35 s (tiembla ~0.03), y solo vale si es más lento por más de
+/// `RECENT_NOISE`.
+const STOPPING_RECENT: f32 = 0.35;
+const RECENT_NOISE: f32 = 0.1;
 /// Lo que se le resta a la velocidad estimada, para que el temblor de la
 /// caja no mueva la cámara.
 const VELOCITY_DEADBAND: f32 = 0.04;
-/// Desde esta velocidad (anchos de cuadro por segundo) la persona "camina":
-/// la cámara la acompaña aunque ya esté centrada, en vez de parar y arrancar.
-const WALKING: f32 = 0.08;
+/// Para acompañar a quien camina sin parar y arrancar se mira el último
+/// segundo, que tiembla menos que 0.6 s: al arrancar un eje, para saber si
+/// camina hacia ese lado (si abarca al menos medio segundo)...
+const PACE_WINDOW: Duration = Duration::from_millis(1000);
+const PACE_MIN_SPAN: f32 = 0.5;
+/// ...y lo que giró la cámara se cuenta como si corriera la imagen solo la
+/// mitad de lo medido: con el margen de calibración, mientras la cámara
+/// gira, quien está quieta parece caminar hacia ese lado, y la cámara la
+/// seguiría "acompañando" de largo. Así, ni con una cámara que corre la
+/// imagen la mitad de lo medido.
+const PACE_TURN_SHARE: f32 = 0.5;
+/// Si arrancó porque caminaba hacia ese lado (a esto o más), la cámara la
+/// sigue acompañando, a su paso en el último segundo, mientras camine hacia
+/// ese lado al menos a esto (anchos de cuadro por segundo): aunque ya esté
+/// centrada, en vez de parar y arrancar. Antes pedía 0.08 con la velocidad
+/// de 0.6 s menos el temblor, y a quien caminaba a menos de 0.2 (paso
+/// normal con poco zoom) la seguía a saltos.
+const PACE_MIN: f32 = 0.02;
 /// Lo mandado que se recuerda, para descontar lo que la cámara se movió.
 const HISTORY_KEEP: Duration = Duration::from_secs(2);
 /// Cada cuánto se le pregunta el zoom a la cámara mientras se sigue (el
@@ -231,6 +308,8 @@ pub enum Command {
 pub enum Phase {
     Following,
     Searching,
+    /// Se perdió: la cámara no se mueve hasta reconocerla por la ropa.
+    Waiting,
 }
 
 /// Qué cambió en un paso, para avisarle a la interfaz.
@@ -241,7 +320,13 @@ pub enum Change {
     Reacquired { new_id: u32 },
     Searching,
     Found,
-    /// No volvió: se terminó el seguimiento.
+    /// No volvió: la cámara fue al plano seguro (o se quedó quieta) y la
+    /// espera para reconocerla por la ropa.
+    Waiting,
+    /// Mientras se la esperaba, volvió a verse (con este número): se la
+    /// sigue de nuevo.
+    Reattached { new_id: u32 },
+    /// No volvió y no se conocía su ropa: se terminó el seguimiento.
     Lost,
 }
 
@@ -283,9 +368,24 @@ pub struct Follow {
     /// Cada eje (pan, tilt) que se movió y todavía no deja el punto justo al
     /// centro del cuadro guía.
     centering: [Option<Centering>; 2],
+    /// Cada eje (pan, tilt) que arrancó porque la persona caminaba hacia ese
+    /// lado: la acompaña, aunque llegue al centro, hasta que la orden diga
+    /// parar (se atrasó del centro o se detuvo). Mientras la alcanza, la
+    /// cámara va más rápido que ella, y con lo girado contado a medias
+    /// (`PACE_TURN_SHARE`) parecía que ya no caminaba: paraba y arrancaba.
+    /// Si arrancó para alcanzarla, al centro para aunque se la vea caminar:
+    /// con el video más atrasado de lo calculado, lo que la cámara acelera
+    /// parece que camina, y con mucho zoom iba y venía.
+    walking: [bool; 2],
     /// Los últimos cuadros de la persona: (cuándo se tomó, dónde estaba el
     /// punto de mira en x, en y), para estimar hacia dónde camina.
     samples: Vec<(Instant, f32, f32)>,
+    /// La velocidad que llevaba antes de dejar de verse: vale mientras no
+    /// haya cuadros nuevos suficientes para estimarla (si no, al volver a
+    /// verla la cámara la creería quieta y se detendría).
+    velocity_before: Option<(f32, f32)>,
+    /// Si se la está buscando hacia donde salió del cuadro.
+    search: Search,
     guide: Guide,
     /// Su ropa, aprendida en los cuadros en que no se tapaba con nadie.
     look: Option<Look>,
@@ -296,6 +396,30 @@ pub struct Follow {
     switch_to: Option<(u32, u32)>,
     /// Cuándo se anotó en el log cuánto se parece cada uno a ella.
     look_logged_at: Option<Instant>,
+    /// Mientras se la espera, cada número que se ve sin taparse con nadie.
+    waiting: HashMap<u32, Seen>,
+}
+
+/// Alguien visto mientras se la espera.
+#[derive(Debug, Clone)]
+struct Seen {
+    /// Cuándo se lo vio solo por primera vez y por última.
+    since: Instant,
+    last: Instant,
+    /// Su ropa, promediada en esos cuadros (`samples` cuenta los cuadros).
+    look: Look,
+    /// El alto de su caja la última vez (fracción del cuadro): solo para el
+    /// log, que así dice si no se lo siguió por verse chico.
+    h: f32,
+}
+
+/// La búsqueda hacia donde salió del cuadro, desde que dejó de verse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Search {
+    No,
+    Going,
+    /// Ya giró lo que tocaba: no se vuelve a girar hasta verla otra vez.
+    Over,
 }
 
 /// La ropa de alguien: promedio de los histogramas de sus cuadros.
@@ -414,12 +538,16 @@ impl Follow {
             // Al empezar la deja justo al centro, aunque ya esté dentro del
             // cuadro guía.
             centering: [Some(Centering::START); 2],
+            walking: [false; 2],
             samples: Vec::new(),
+            velocity_before: None,
+            search: Search::No,
             guide: Guide::default(),
             look: None,
             others_look: HashMap::new(),
             switch_to: None,
             look_logged_at: None,
+            waiting: HashMap::new(),
         })
     }
 
@@ -456,6 +584,9 @@ impl Follow {
 
     /// Un cuadro nuevo del detector.
     pub fn on_frame(&mut self, objects: &[TrackObject], now: Instant) -> Step {
+        if self.phase == Phase::Waiting {
+            return self.wait(objects, now);
+        }
         let mut step = Step::default();
 
         let mut target = objects.iter().find(|o| o.id == self.target_id);
@@ -487,18 +618,23 @@ impl Follow {
             self.target_id = new.id;
             self.switch_to = None;
             step.change = Some(Change::Reacquired { new_id: new.id });
+            if target.is_some() {
+                // Los cuadros de antes pueden ser de la otra persona: su
+                // velocidad se estima de cero.
+                self.samples.clear();
+                self.velocity_before = None;
+            }
             target = Some(new);
-            // Su velocidad se estima de cero.
-            self.samples.clear();
         }
 
         let Some(target) = target else {
-            self.on_missing(now, &mut step);
+            self.on_missing(now, true, &mut step);
             return step;
         };
 
         self.last_box = BBox::of(target);
         self.last_seen = now;
+        self.search = Search::No;
         self.add_sample(now);
         self.others
             .extend(objects.iter().map(|o| o.id).filter(|id| *id != self.target_id));
@@ -520,13 +656,16 @@ impl Follow {
     /// atrasó). Solo actúa si de verdad no llegan cuadros.
     pub fn on_tick(&mut self, last_frame: Instant, now: Instant) -> Step {
         let mut step = Step::default();
-        if now.duration_since(last_frame) >= STALE_FRAMES {
-            self.on_missing(now, &mut step);
+        // Esperándola, la cámara ya está quieta.
+        if self.phase != Phase::Waiting && now.duration_since(last_frame) >= STALE_FRAMES {
+            // Sin imagen no se la busca: girar a ciegas no la encontraría.
+            self.on_missing(now, false, &mut step);
         }
         step
     }
 
-    fn on_missing(&mut self, now: Instant, step: &mut Step) {
+    /// No se ve a la persona en este cuadro (`frames`) o no llegan cuadros.
+    fn on_missing(&mut self, now: Instant, frames: bool, step: &mut Step) {
         let gone = now.duration_since(self.last_seen);
         if gone >= LOST_AFTER {
             if self.is_moving() {
@@ -536,19 +675,205 @@ impl Follow {
                 step.commands.push(Command::RecallPreset(preset));
             }
             self.mark_sent(Sent::Stopped, now);
-            step.change = Some(Change::Lost);
+            if self.look.as_ref().is_some_and(|l| l.ready()) {
+                log::info!("#{} se perdió de vista: se la espera para reconocerla por la ropa", self.target_id);
+                self.phase = Phase::Waiting;
+                self.waiting.clear();
+                step.change = Some(Change::Waiting);
+            } else {
+                step.change = Some(Change::Lost);
+            }
             return;
         }
-        if gone >= STOP_AFTER {
-            if self.sent != Sent::Stopped {
-                step.commands.push(Command::Stop);
-                self.mark_sent(Sent::Stopped, now);
+        let search = if frames && gone < SEARCH_FOR { self.search_motion(now) } else { None };
+        match (search, self.search) {
+            (Some(m), Search::No) => {
+                let side = if m.direction == PtzDirection::Right { "la derecha" } else { "la izquierda" };
+                log::info!("#{} salió del cuadro: se la busca hacia {side}", self.target_id);
+                self.search = Search::Going;
             }
-            if self.phase == Phase::Following {
-                self.phase = Phase::Searching;
-                step.change = Some(Change::Searching);
+            (None, Search::Going) => {
+                log::info!("Se dejó de girar buscando a #{}", self.target_id);
+                self.search = Search::Over;
+            }
+            _ => {}
+        }
+        if let Some(m) = search {
+            self.send(Some(m), now, step);
+        } else if gone >= STOP_AFTER && self.sent != Sent::Stopped {
+            step.commands.push(Command::Stop);
+            self.mark_sent(Sent::Stopped, now);
+        }
+        if gone >= STOP_AFTER && self.phase == Phase::Following {
+            self.phase = Phase::Searching;
+            step.change = Some(Change::Searching);
+        }
+    }
+
+    /// Un cuadro mientras se la espera: la cámara no se mueve. Se promedia la
+    /// ropa de cada uno, y si alguien se ve como ella sin dudas (ver
+    /// `REATTACH_AFTER`), se la vuelve a seguir con su número.
+    fn wait(&mut self, objects: &[TrackObject], now: Instant) -> Step {
+        let mut step = Step::default();
+        let Some(model) = self.look.as_ref().map(|l| l.hist.clone()) else {
+            return step;
+        };
+        for o in objects.iter().filter(|o| o.label == self.label && alone(o, objects)) {
+            let Some(look) = o.look.as_deref() else { continue };
+            let seen = self.waiting.entry(o.id).or_insert_with(|| Seen {
+                since: now,
+                last: now,
+                look: Look { hist: look.to_vec(), samples: 0 },
+                h: o.h,
+            });
+            seen.look.learn(look);
+            seen.last = now;
+            seen.h = o.h;
+        }
+        self.waiting.retain(|_, s| now.duration_since(s.last) <= WAIT_FORGET);
+        self.log_waiting(&model, now);
+
+        let like = |s: &Seen| similarity(&s.look.hist, &model);
+        let found = objects
+            .iter()
+            .filter(|o| o.label == self.label && o.h >= WAIT_MIN_HEIGHT && !self.others.contains(&o.id))
+            .filter_map(|o| self.waiting.get(&o.id).map(|s| (o, s)))
+            .max_by(|a, b| like(a.1).total_cmp(&like(b.1)))
+            .filter(|(o, s)| {
+                like(s) >= LOOK_SAME
+                    && s.look.samples >= REATTACH_MIN_FRAMES
+                    && now.duration_since(s.since) >= REATTACH_AFTER
+                    && self.waiting.iter().all(|(id, other)| *id == o.id || like(other) < LOOK_DIFFERENT)
+            })
+            .map(|(o, s)| (o, like(s)));
+        let Some((o, how_like)) = found else {
+            return step;
+        };
+
+        log::info!("Volvió a verse como #{} (ropa {how_like:.2}): se la sigue de nuevo", o.id);
+        self.target_id = o.id;
+        self.last_box = BBox::of(o);
+        self.last_seen = now;
+        self.phase = Phase::Following;
+        self.search = Search::No;
+        self.samples.clear();
+        self.velocity_before = None;
+        self.switch_to = None;
+        self.waiting.clear();
+        self.others.extend(objects.iter().map(|o| o.id).filter(|id| *id != self.target_id));
+        self.add_sample(now);
+        // Si la cámara todavía iba al plano seguro, se detiene ahí, y se
+        // espera a que el video la muestre quieta antes de moverla; después
+        // la deja justo al centro.
+        step.commands.push(Command::Stop);
+        self.mark_sent(Sent::Stopped, now);
+        self.axis_stopped_at = [Some(now); 2];
+        self.centering = [Some(Centering::START); 2];
+        step.change = Some(Change::Reattached { new_id: o.id });
+        step
+    }
+
+    /// Una vez por segundo, en el log de depuración, cuánto se parece a ella
+    /// cada uno de los que se ven mientras se la espera (y desde cuándo).
+    fn log_waiting(&mut self, model: &[f32], now: Instant) {
+        if !log::log_enabled!(log::Level::Debug)
+            || self.look_logged_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+        {
+            return;
+        }
+        let mut parts: Vec<(u32, String)> = self
+            .waiting
+            .iter()
+            .map(|(id, s)| {
+                let secs = now.duration_since(s.since).as_secs_f32();
+                // Por qué no se lo seguiría aunque se le parezca.
+                let why_not = if self.others.contains(id) {
+                    ", estaba junto a ella"
+                } else if s.h < WAIT_MIN_HEIGHT {
+                    ", muy chico"
+                } else {
+                    ""
+                };
+                let like = similarity(&s.look.hist, model);
+                (*id, format!("#{id} {like:.2} ({secs:.1} s, alto {:.2}{why_not})", s.h))
+            })
+            .collect();
+        parts.sort();
+        let parts: Vec<String> = parts.into_iter().map(|(_, p)| p).collect();
+        log::debug!("Esperando a que vuelva #{}: {}", self.target_id, parts.join(", "));
+        self.look_logged_at = Some(now);
+    }
+
+    /// Por qué costado salió del cuadro (`true` a la derecha): el que tocaba
+    /// la última vez que se la vio, o al que iba a llegar enseguida. Arriba y
+    /// abajo no cuentan: con zoom la caja suele tocar el borde de abajo (o el
+    /// de arriba) sin que la persona se vaya.
+    fn exit_side(&self) -> Option<bool> {
+        let b = self.last_box;
+        let ahead = self.frame_velocity() * EXIT_AHEAD.as_secs_f32();
+        let left = b.x + ahead.min(0.0) <= EXIT_EDGE;
+        let right = b.x + b.w + ahead.max(0.0) >= 1.0 - EXIT_EDGE;
+        match (left, right) {
+            (false, true) => Some(true),
+            (true, false) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Cómo buscarla si salió por un costado: girar hacia ese lado sin
+    /// frenar, al menos a lo que caminaba más `SEARCH_SPEED`, mientras no
+    /// haya terminado de buscarla (ver `SEARCH_PAST`).
+    fn search_motion(&self, now: Instant) -> Option<Motion> {
+        if self.search == Search::Over {
+            return None;
+        }
+        let right = self.exit_side()?;
+        let sign = if right { 1.0 } else { -1.0 };
+        let (gx, _) = self.guide.center();
+        if sign * (self.predicted_x(now) - gx) <= -SEARCH_PAST {
+            return None;
+        }
+        let (vx, _) = self.person_velocity();
+        let image_speed = ((sign * vx).max(0.0) + SEARCH_SPEED).min(MAX_IMAGE_SPEED);
+        let mut units = image_speed / self.image_per_unit().0;
+        if let Sent::Moving(cur) = self.sent {
+            let pan = motion_units(cur).0;
+            if pan * sign > 0.0 {
+                units = units.max(pan.abs());
             }
         }
+        Some(Motion {
+            direction: if right { PtzDirection::Right } else { PtzDirection::Left },
+            pan_speed: speed_for(units, MAX_SPEED_PAN),
+            tilt_speed: 1,
+        })
+    }
+
+    /// Dónde estaría ahora el punto de mira, en x, si siguió caminando como
+    /// iba: donde se la vio, más lo que caminó desde que se tomó ese cuadro,
+    /// menos lo que giró la cámara desde entonces.
+    fn predicted_x(&self, now: Instant) -> f32 {
+        let (ax, _) = self.aim_point();
+        let (vx, _) = self.person_velocity();
+        let taken = self.last_seen.checked_sub(FRAME_AGE).unwrap_or(self.last_seen);
+        let (pan, _) = self.turned_between(taken, now);
+        ax + vx * now.saturating_duration_since(taken).as_secs_f32() - self.image_per_unit().0 * pan
+    }
+
+    /// A qué velocidad se corría por el cuadro (no por la escena: sin
+    /// descontar lo que giró la cámara) en los últimos cuadros, en x.
+    fn frame_velocity(&self) -> f32 {
+        let Some(&(last, ..)) = self.samples.last() else { return 0.0 };
+        let recent: Vec<(f32, f32, f32)> = self
+            .samples
+            .iter()
+            .filter(|(t, ..)| last.duration_since(*t).as_secs_f32() <= VELOCITY_RECENT)
+            .map(|&(t, x, y)| (t.duration_since(self.samples[0].0).as_secs_f32(), x, y))
+            .collect();
+        if recent.len() < 3 {
+            return 0.0;
+        }
+        slope(&recent).0
     }
 
     /// La persona dejó de verse con su número: otro número que sea ella.
@@ -712,6 +1037,7 @@ impl Follow {
     fn desired_motion(&mut self, now: Instant) -> Option<Motion> {
         let (ex, ey) = self.predicted_error(now);
         let (vx, vy) = self.person_velocity();
+        let ((px, py), (wx, wy)) = self.pace();
         let (kx, ky) = self.image_per_unit();
         let (dead_x, dead_y) = (self.guide.w / 2.0, self.guide.h / 2.0);
 
@@ -731,6 +1057,9 @@ impl Follow {
             Axis {
                 error: ex,
                 velocity: vx,
+                pace: px,
+                walk_speed: wx,
+                walking: self.walking[0],
                 dead: dead_x,
                 stop: (dead_x / 2.0).min(STOP_X),
                 centered: (dead_x / 2.0).min(STOP_X).min(CENTERED_X),
@@ -741,21 +1070,43 @@ impl Follow {
             moving_x,
             now,
         );
-        let vert = self.axis(
-            1,
-            Axis {
-                error: ey,
-                velocity: vy,
-                dead: dead_y,
-                stop: (dead_y / 2.0).min(STOP_Y),
-                centered: (dead_y / 2.0).min(STOP_Y).min(CENTERED_Y),
-                rest_error: self.rest_error(1, now),
-                image_per_unit: ky,
-                max_speed: MAX_SPEED_TILT,
-            },
-            moving_y,
-            now,
-        );
+        let mut tilt = Axis {
+            error: ey,
+            velocity: vy,
+            pace: py,
+            walk_speed: wy,
+            walking: self.walking[1],
+            dead: dead_y,
+            stop: (dead_y / 2.0).min(STOP_Y),
+            centered: (dead_y / 2.0).min(STOP_Y).min(CENTERED_Y),
+            rest_error: self.rest_error(1, now),
+            image_per_unit: ky,
+            max_speed: MAX_SPEED_TILT,
+        };
+        // La cabeza manda: si quedó más de HEAD_SLACK por encima de la
+        // línea, o la cámara ya sube por ella y todavía no llega, se mueve
+        // por la cabeza, sin la zona muerta del cuadro guía. Si no, por el
+        // pecho, pero sin bajar tanto que la pase por encima (tampoco al
+        // acercarla al centro con la cámara quieta).
+        if let Some(head) = self.head(now) {
+            tilt.rest_error = tilt.rest_error.map(|r| r.min(r - head.gap));
+            let going_up = moving_y == Some(false);
+            if head.error < -HEAD_SLACK || (going_up && head.error < -HEAD_STOP) {
+                tilt = Axis {
+                    error: head.error,
+                    velocity: if head.cut { 0.0 } else { vy },
+                    pace: 0.0,
+                    walk_speed: 0.0,
+                    walking: false,
+                    dead: HEAD_SLACK,
+                    stop: HEAD_STOP,
+                    ..tilt
+                };
+            } else {
+                tilt.error = tilt.error.min(head.error);
+            }
+        }
+        let vert = self.axis(1, tilt, moving_y, now);
 
         let direction = match (horiz.map(|h| h.0), vert.map(|v| v.0)) {
             (None, None) => return None,
@@ -787,6 +1138,11 @@ impl Follow {
         let settling = self.settling(i, now);
         let centering = self.centering[i];
         let command = axis_command(a, moving, centering, settling);
+        self.walking[i] = match (moving, command) {
+            (None, Some((positive, _))) => a.pace.abs() >= PACE_MIN && (a.pace > 0.0) == positive,
+            (Some(_), Some(_)) => self.walking[i],
+            (_, None) => false,
+        };
         if moving.is_none() {
             let nudge = nudge_error(&a, centering, settling);
             let centered = a.rest_error.is_some_and(|r| r.abs() <= a.centered);
@@ -853,6 +1209,31 @@ impl Follow {
         (ax - gx, ay - gy)
     }
 
+    /// Para encuadrar la cabeza de una persona (ver `HEAD_LINE`); `None` con
+    /// otros objetos.
+    fn head(&self, now: Instant) -> Option<Head> {
+        if self.label != "person" {
+            return None;
+        }
+        let b = self.last_box;
+        let cut = b.y <= TOP_EDGE;
+        let top = if cut { -HEAD_UNSEEN } else { b.y };
+        // Como `predicted_error`: lo que muestra el cuadro, lo que caminó y
+        // lo que la cámara giró desde que se tomó.
+        let taken = now.checked_sub(FRAME_AGE).unwrap_or(now);
+        let (_, tilt) = self.turned_between(taken, now + MOVE_DELAY);
+        let (_, ky) = self.image_per_unit();
+        let vy = if cut { 0.0 } else { self.person_velocity().1 };
+        let ahead = (FRAME_AGE + MOVE_DELAY).as_secs_f32();
+        let (_, aim_y) = self.aim_point();
+        let (_, gy) = self.guide.center();
+        Some(Head {
+            error: top + vy * ahead - ky * tilt - HEAD_LINE,
+            gap: aim_y - top - (gy - HEAD_LINE),
+            cut,
+        })
+    }
+
     /// Dónde está el punto de mira en el último cuadro: el pecho de una
     /// persona, el centro de un objeto.
     fn aim_point(&self) -> (f32, f32) {
@@ -863,45 +1244,92 @@ impl Follow {
 
     fn add_sample(&mut self, now: Instant) {
         let taken = now.checked_sub(FRAME_AGE).unwrap_or(now);
-        // Un hueco (la taparon, el detector se atrasó): se empieza de nuevo.
+        // Un hueco (la taparon, salió del cuadro, el detector se atrasó): se
+        // empieza de nuevo, recordando a qué velocidad iba.
         if self.samples.last().is_some_and(|(t, ..)| taken.duration_since(*t) > STOP_AFTER) {
+            self.velocity_before = Some(self.person_velocity());
             self.samples.clear();
         }
         let (ax, ay) = self.aim_point();
         self.samples.push((taken, ax, ay));
-        while self.samples.first().is_some_and(|(t, ..)| taken.duration_since(*t) > VELOCITY_WINDOW) {
+        while self.samples.first().is_some_and(|(t, ..)| taken.duration_since(*t) > PACE_WINDOW) {
             self.samples.remove(0);
         }
     }
 
     /// A qué velocidad se mueve la persona por la escena (fracción del
     /// cuadro por segundo): lo que se corrió en el cuadro más lo que giró la
-    /// cámara mientras tanto. Cero si no hay cuadros suficientes.
+    /// cámara mientras tanto, en los últimos `VELOCITY_WINDOW`, menos el
+    /// temblor. Si no hay cuadros suficientes, la que llevaba antes de dejar
+    /// de verse (o cero).
     fn person_velocity(&self) -> (f32, f32) {
-        let s = &self.samples;
-        if s.len() < VELOCITY_MIN_SAMPLES {
-            return (0.0, 0.0);
+        let shrink = |v: f32| v.signum() * (v.abs() - VELOCITY_DEADBAND).max(0.0);
+        match self.fit_since(VELOCITY_WINDOW, VELOCITY_MIN_SPAN, VELOCITY_RECENT) {
+            Some(fit) => {
+                let (vx, vy) = fit.slower(self.image_per_unit());
+                (shrink(vx), shrink(vy))
+            }
+            None => self.velocity_before.unwrap_or((0.0, 0.0)),
         }
+    }
+
+    /// Para acompañarla sin parar: (si sigue caminando, a qué velocidad, con
+    /// el último segundo y contando lo girado con `PACE_TURN_SHARE`; y a qué
+    /// velocidad ir). Ceros si no hay cuadros suficientes.
+    ///
+    /// Lo primero no mira el final de la ventana: cuando la cámara cambia de
+    /// velocidad, la imagen también, y con lo girado contado a medias
+    /// parecía que se detenía.
+    ///
+    /// Lo segundo es como `person_velocity`, pero con el último segundo
+    /// (desde 0.3 s), sin restar el temblor (ya se sabe que camina), con
+    /// `Fit::clearly_slower`, y contando lo girado tal como se midió, no con
+    /// el margen de calibración: con el margen, mientras la cámara gira, quien
+    /// se detuvo parece seguir caminando (0.3 de lo que gira), y la cámara
+    /// seguía de largo. Va multiplicada por el margen porque así se pasa a
+    /// velocidad de la cámara (que divide por él): la cámara gira lo que la
+    /// persona camina, según lo medido.
+    fn pace(&self) -> ((f32, f32), (f32, f32)) {
+        let k = image_per_unit(self.zoom.unwrap_or(FALLBACK_ZOOM));
+        let walking = self.fit_since(PACE_WINDOW, PACE_MIN_SPAN, STOPPING_RECENT).map_or((0.0, 0.0), |fit| {
+            let share = PACE_TURN_SHARE * k;
+            fit.all.scene((share, share * TILT_IMAGE_RATIO))
+        });
+        let speed = self.fit_since(PACE_WINDOW, VELOCITY_MIN_SPAN, STOPPING_RECENT).map_or((0.0, 0.0), |fit| {
+            let (x, y) = fit.clearly_slower((k, k * TILT_IMAGE_RATIO));
+            (CALIBRATION_MARGIN * x, CALIBRATION_MARGIN * y)
+        });
+        (walking, speed)
+    }
+
+    /// Cómo se movió la persona en los cuadros tomados en `window` hasta el
+    /// último (al menos `VELOCITY_MIN_SAMPLES`, abarcando `min_span`
+    /// segundos), y en los últimos `recent` segundos de ellos (al menos 3).
+    fn fit_since(&self, window: Duration, min_span: f32, recent: f32) -> Option<Fit> {
+        let last = self.samples.last()?.0;
+        let from = self.samples.partition_point(|(t, ..)| last.duration_since(*t) > window);
+        let s = &self.samples[from..];
+        if s.len() < VELOCITY_MIN_SAMPLES || last.duration_since(s[0].0).as_secs_f32() < min_span {
+            return None;
+        }
+        let recent = s.partition_point(|(t, ..)| last.duration_since(*t).as_secs_f32() > recent);
+        Some(Fit { all: self.slopes(s), recent: self.slopes(&s[recent.min(s.len() - 3)..]) })
+    }
+
+    /// Pendientes (por segundo) de dónde se vio a la persona y de lo que giró
+    /// la cámara, en estos cuadros.
+    fn slopes(&self, s: &[(Instant, f32, f32)]) -> Slopes {
         let first = s[0].0;
-        if s[s.len() - 1].0.duration_since(first).as_secs_f32() < VELOCITY_MIN_SPAN {
-            return (0.0, 0.0);
-        }
-        let (kx, ky) = self.image_per_unit();
-        let points: Vec<(f32, f32, f32)> = s
+        let at = |t: Instant| t.duration_since(first).as_secs_f32();
+        let image: Vec<(f32, f32, f32)> = s.iter().map(|&(t, x, y)| (at(t), x, y)).collect();
+        let turn: Vec<(f32, f32, f32)> = s
             .iter()
-            .map(|(t, ax, ay)| {
-                let (pan, tilt) = self.turned_between(first, *t);
-                (t.duration_since(first).as_secs_f32(), ax + kx * pan, ay + ky * tilt)
+            .map(|&(t, ..)| {
+                let (pan, tilt) = self.turned_between(first, t);
+                (at(t), pan, tilt)
             })
             .collect();
-        let last = points[points.len() - 1].0;
-        let recent_from = points.partition_point(|p| p.0 < last - VELOCITY_RECENT);
-        let (lx, ly) = slope(&points);
-        let (rx, ry) = slope(&points[recent_from.min(points.len() - 3)..]);
-        // La más lenta de las dos, y cero si no van para el mismo lado.
-        let slower = |a: f32, b: f32| if a * b <= 0.0 { 0.0 } else { a.signum() * a.abs().min(b.abs()) };
-        let shrink = |v: f32| v.signum() * (v.abs() - VELOCITY_DEADBAND).max(0.0);
-        (shrink(slower(lx, rx)), shrink(slower(ly, ry)))
+        Slopes { image: slope(&image), turn: slope(&turn) }
     }
 
     /// Fracción del cuadro (ancho, alto) que se corre la imagen por cada
@@ -951,9 +1379,11 @@ impl Follow {
         };
         if before.0 && !after.0 {
             self.axis_stopped_at[0] = Some(now);
+            self.walking[0] = false;
         }
         if before.1 && !after.1 {
             self.axis_stopped_at[1] = Some(now);
+            self.walking[1] = false;
         }
         // Una orden nueva reemplaza a la que todavía no hacía efecto.
         while self.history.last().is_some_and(|last| last.from >= effective.from) {
@@ -993,6 +1423,67 @@ impl Follow {
     }
 }
 
+/// Cuánto se corrió la persona por el cuadro y cuánto giró la cámara, por
+/// segundo.
+#[derive(Debug, Clone, Copy)]
+struct Slopes {
+    image: (f32, f32),
+    turn: (f32, f32),
+}
+
+impl Slopes {
+    /// Velocidad por la escena, si cada unidad girada corre la imagen `k`.
+    fn scene(&self, k: (f32, f32)) -> (f32, f32) {
+        (self.image.0 + k.0 * self.turn.0, self.image.1 + k.1 * self.turn.1)
+    }
+}
+
+/// Cómo se movió la persona en una ventana de cuadros y en su final.
+#[derive(Debug, Clone, Copy)]
+struct Fit {
+    all: Slopes,
+    recent: Slopes,
+}
+
+impl Fit {
+    /// Velocidad por la escena (ver `Slopes::scene`): la más lenta entre la
+    /// de la ventana y la de su final, y cero si no van para el mismo lado.
+    fn slower(&self, k: (f32, f32)) -> (f32, f32) {
+        let (all, recent) = (self.all.scene(k), self.recent.scene(k));
+        let pick = |a: f32, r: f32| if a * r <= 0.0 { 0.0 } else { a.signum() * a.abs().min(r.abs()) };
+        (pick(all.0, recent.0), pick(all.1, recent.1))
+    }
+
+    /// Velocidad por la escena: la de la ventana, o la de su final si es
+    /// claramente más lenta (`RECENT_NOISE`; cero si va para el otro lado).
+    fn clearly_slower(&self, k: (f32, f32)) -> (f32, f32) {
+        let (all, recent) = (self.all.scene(k), self.recent.scene(k));
+        let pick = |a: f32, r: f32| {
+            if (a - r) * a.signum() <= RECENT_NOISE {
+                a
+            } else if a * r <= 0.0 {
+                0.0
+            } else {
+                r
+            }
+        };
+        (pick(all.0, recent.0), pick(all.1, recent.1))
+    }
+}
+
+/// La cabeza de una persona, para encuadrarla (ver `HEAD_LINE`).
+#[derive(Debug, Clone, Copy)]
+struct Head {
+    /// Cuánto le falta a lo de arriba de la caja para quedar en `HEAD_LINE`
+    /// cuando la orden haga efecto (negativo: está más arriba).
+    error: f32,
+    /// Cuánto más le falta al pecho que a la cabeza (para pasar a la cabeza
+    /// el promedio de los cuadros quietos, que se toma del pecho).
+    gap: f32,
+    /// Si la caja llega al borde de arriba (la cabeza está fuera).
+    cut: bool,
+}
+
 /// Lo que se sabe de un eje para decidir cómo moverlo.
 #[derive(Debug, Clone, Copy)]
 struct Axis {
@@ -1000,6 +1491,13 @@ struct Axis {
     error: f32,
     /// Velocidad de la persona (fracción del cuadro por segundo).
     velocity: f32,
+    /// Si camina: a qué velocidad, contada para no confundir a quien está
+    /// quieta (ver `PACE_TURN_SHARE`), para saber al arrancar si la acompaña...
+    pace: f32,
+    /// ...y a qué velocidad acompañarla.
+    walk_speed: f32,
+    /// Si arrancó porque caminaba hacia ese lado (ver `Follow::walking`).
+    walking: bool,
     /// Hasta dónde puede alejarse sin mover la cámara (medio cuadro guía).
     dead: f32,
     /// Ya en movimiento, a qué distancia del centro se detiene.
@@ -1050,6 +1548,13 @@ fn axis_command(
             return Some((r > 0.0, speed_for(units, a.max_speed)));
         }
     }
+    // Acompaña a quien camina hacia donde ya gira, si arrancó porque
+    // caminaba, mientras se la vea caminar. Dónde estará no se calcula con
+    // esa velocidad (más pareja): era más suave, pero si el video llega más
+    // tarde de lo calculado, con mucho zoom iba y venía.
+    let walking_along = moving.is_some_and(|positive| {
+        a.walking && a.walk_speed.abs() >= PACE_MIN && (a.walk_speed > 0.0) == positive
+    });
     let e = a.error;
     let nudging = centering.is_some_and(|c| c.nudge.is_some());
     let limit = match moving {
@@ -1059,21 +1564,23 @@ fn axis_command(
         None => a.dead,
     };
     let off = e.abs() > limit;
-    let walking_along = moving.is_some_and(|positive| {
-        a.velocity.abs() >= WALKING && (a.velocity > 0.0) == positive
-    });
     if !off && !walking_along {
         return None;
     }
     if moving.is_none() && settling && e.abs() < SETTLE_UNLESS_BEYOND.max(a.dead + 0.1) {
         return None;
     }
-    let correction = if off {
-        e.signum() * (GAIN * e.abs() + BOOST * (e.abs() - BOOST_FROM).max(0.0))
-    } else {
-        0.0
+    // Acompañándola va a su paso (sin restar el temblor: ya se sabe que
+    // camina), y aunque esté dentro de lo que la deja quieta corrige un poco
+    // hacia el centro, más rápido si se adelantó y más lento si se atrasó.
+    let (velocity, correction) = match (off, walking_along) {
+        (true, along) => (
+            if along { a.walk_speed } else { a.velocity },
+            e.signum() * (GAIN * e.abs() + BOOST * (e.abs() - BOOST_FROM).max(0.0)),
+        ),
+        (false, _) => (a.walk_speed, GAIN * e),
     };
-    let image_speed = (a.velocity + correction).clamp(-MAX_IMAGE_SPEED, MAX_IMAGE_SPEED);
+    let image_speed = (velocity + correction).clamp(-MAX_IMAGE_SPEED, MAX_IMAGE_SPEED);
     if image_speed == 0.0 {
         return None;
     }
@@ -1082,9 +1589,15 @@ fn axis_command(
     if moving.is_some_and(|positive| (image_speed > 0.0) != positive) {
         return None;
     }
+    // Acompañándola, si pide menos de la mitad de la velocidad 1 (con mucho
+    // zoom, quien camina muy despacio), para: a 1 se le adelantaría.
+    let units = image_speed.abs() / a.image_per_unit;
+    if !off && units < units_per_s(1) / 2.0 {
+        return None;
+    }
     // Con mucho zoom puede pedir menos que la velocidad 1: va a 1 (si no,
     // arrancaría y pararía sin llegar nunca).
-    Some((image_speed > 0.0, speed_for(image_speed.abs() / a.image_per_unit, a.max_speed)))
+    Some((image_speed > 0.0, speed_for(units, a.max_speed)))
 }
 
 /// Si un eje quieto tiene que acercar el punto al centro: cuánto le falta,
@@ -1212,7 +1725,8 @@ fn axes(d: PtzDirection) -> (bool, bool) {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct FollowState {
     pub camera_slug: String,
-    /// "following", "searching" o "idle".
+    /// "following", "searching", "waiting" (se perdió y se la espera) o
+    /// "idle".
     pub state: &'static str,
     pub target_id: Option<u32>,
     /// Por qué se dejó de seguir, cuando `state` es "idle".
@@ -1406,7 +1920,12 @@ impl AutoTracker {
             let bytes = match command {
                 Command::Move(m) => pan_tilt(m.direction, m.pan_speed, m.tilt_speed),
                 Command::Stop => pan_tilt_stop(),
-                Command::RecallPreset(p) => recall_preset(*p),
+                Command::RecallPreset(p) => {
+                    // Al perder a alguien la cámara quizá está al aire: va
+                    // despacio a la posición.
+                    send(&ip, port, &preset_speed(PRESET_SPEED_GENTLE)).await;
+                    recall_preset(*p)
+                }
             };
             send(&ip, port, &bytes).await;
         }
@@ -1425,6 +1944,8 @@ impl AutoTracker {
                         Change::Reacquired { .. } => log::info!("En {} se sigue ahora a #{}", slug, id),
                         Change::Searching => log::info!("En {} se busca a #{}", slug, id),
                         Change::Found => log::info!("En {} volvió a verse #{}", slug, id),
+                        Change::Waiting => log::info!("En {} se perdió de vista #{}: se la espera", slug, id),
+                        Change::Reattached { .. } => log::info!("En {} se sigue de nuevo a #{}", slug, id),
                         Change::Lost => {}
                     }
                 }
@@ -1445,8 +1966,10 @@ fn state_of(inner: &Inner, slug: &str) -> FollowState {
             state: match slot.follow.phase() {
                 Phase::Following => "following",
                 Phase::Searching => "searching",
+                Phase::Waiting => "waiting",
             },
-            target_id: Some(slot.follow.target_id()),
+            // Esperándola, su número de antes ya no es de nadie en pantalla.
+            target_id: (slot.follow.phase() != Phase::Waiting).then(|| slot.follow.target_id()),
             reason: None,
         },
         None => FollowState::idle(slug, None),
@@ -1516,6 +2039,9 @@ mod tests {
         Axis {
             error,
             velocity,
+            pace: velocity,
+            walk_speed: velocity,
+            walking: false,
             dead: DEAD_X,
             stop: STOP_X,
             centered: CENTERED_X,
@@ -1743,13 +2269,19 @@ mod tests {
 
     #[test]
     fn acompana_a_quien_camina_aunque_este_centrada() {
-        // Centrada, pero caminando hacia donde ya gira: sigue a su paso.
-        let (right, speed) = axis_command(pan(0.0, 0.3), Some(true), None, false).unwrap();
+        // Arrancó porque caminaba y, centrada, sigue caminando hacia donde
+        // ya gira: sigue a su paso, aunque sea despacio (antes, a menos de
+        // 0.08 paraba y arrancaba).
+        let caminando = |error, velocity| Axis { walking: true, ..pan(error, velocity) };
+        let (right, speed) = axis_command(caminando(0.0, 0.3), Some(true), None, false).unwrap();
         assert!(right);
         assert_eq!(speed, speed_for(0.3 / image_per_unit(0x1072), MAX_SPEED_PAN));
-        // Caminando hacia el otro lado o muy despacio: para.
-        assert!(axis_command(pan(0.0, -0.3), Some(true), None, false).is_none());
-        assert!(axis_command(pan(0.0, 0.05), Some(true), None, false).is_none());
+        assert!(axis_command(caminando(0.0, 0.05), Some(true), None, false).is_some());
+        // Caminando hacia el otro lado o casi quieta: para.
+        assert!(axis_command(caminando(0.0, -0.3), Some(true), None, false).is_none());
+        assert!(axis_command(caminando(0.0, 0.01), Some(true), None, false).is_none());
+        // Si arrancó para alcanzarla, al centro para.
+        assert!(axis_command(pan(0.0, 0.3), Some(true), None, false).is_none());
         // Si se pasó, no da la vuelta de una: para.
         assert!(axis_command(pan(-0.2, 0.0), Some(true), None, false).is_none());
         assert_eq!(axis_command(pan(-0.2, 0.0), None, None, false).map(|c| c.0), Some(false));
@@ -2020,6 +2552,114 @@ mod tests {
         (f, roja, azul, t)
     }
 
+    /// Sigue a la roja (#5) con la azul (#6) al lado hasta aprender su
+    /// ropa; la roja se va y no vuelve: a los `LOST_AFTER` la cámara va al
+    /// preset 2 y la espera. Devuelve el tiempo.
+    fn esperandola(t0: Instant) -> (Follow, Vec<f32>, Vec<f32>, u64) {
+        let (mut f, roja, azul, mut t) = roja_y_azul(t0);
+        f.set_lost_preset(Some(2));
+        loop {
+            let paso = f.on_frame(&[vestida(6, 0.7, &azul)], ms(t0, t));
+            t += 33;
+            if paso.change == Some(Change::Waiting) {
+                assert!(paso.commands.contains(&Command::RecallPreset(2)), "{:?}", paso.commands);
+                break;
+            }
+            assert!(t < 5000, "no la dio por perdida");
+        }
+        assert_eq!(f.phase(), Phase::Waiting);
+        assert!(!f.is_moving());
+        (f, roja, azul, t)
+    }
+
+    #[test]
+    fn si_se_pierde_la_espera_y_la_reconoce_por_la_ropa() {
+        // José, 2026-12-07: que al perderla y volver al plano seguro la
+        // reconozca y la vuelva a seguir.
+        let t0 = Instant::now();
+        let (mut f, roja, azul, mut t) = esperandola(t0);
+        // Esperándola, sin cuadros la cámara no hace nada.
+        assert_eq!(f.on_tick(ms(t0, t - 1000), ms(t0, t)), Step::default());
+        // Vuelve, con otro número. Hasta verla como ella un segundo, nada.
+        let desde = t;
+        let mut cambio = None;
+        while cambio.is_none() {
+            let paso = f.on_frame(&[vestida(9, 0.3, &roja), vestida(6, 0.7, &azul)], ms(t0, t));
+            if paso.change.is_some() {
+                cambio = Some((t - desde, paso));
+            } else {
+                assert!(paso.commands.is_empty(), "{:?}", paso.commands);
+            }
+            t += 33;
+            assert!(t - desde < 2000, "no la reconoció");
+        }
+        let (tardo, paso) = cambio.unwrap();
+        assert!(tardo >= REATTACH_AFTER.as_millis() as u64, "la reconoció a los {tardo} ms");
+        assert_eq!(paso.change, Some(Change::Reattached { new_id: 9 }));
+        // Si la cámara todavía iba al plano seguro, se detiene ahí.
+        assert_eq!(paso.commands, vec![Command::Stop]);
+        assert_eq!(f.phase(), Phase::Following);
+        assert_eq!(f.target_id(), 9);
+        // Y la vuelve a seguir: está a la izquierda, fuera del cuadro guía.
+        let mut giro = None;
+        for _ in 0..45 {
+            let paso = f.on_frame(&[vestida(9, 0.3, &roja), vestida(6, 0.7, &azul)], ms(t0, t));
+            t += 33;
+            giro = giro.or(paso.commands.into_iter().find_map(|c| match c {
+                Command::Move(m) => Some(m.direction),
+                _ => None,
+            }));
+        }
+        assert_eq!(giro, Some(PtzDirection::Left));
+    }
+
+    #[test]
+    fn esperandola_no_sigue_a_nadie_si_hay_dudas() {
+        let (roja, azul) = (ropa(0), ropa(16));
+        let mut chica = vestida(9, 0.3, &roja);
+        chica.h = 0.1;
+        let casos: Vec<(&str, Vec<TrackObject>)> = vec![
+            ("dos se ven como ella", vec![vestida(9, 0.3, &roja), vestida(10, 0.6, &roja)]),
+            ("la que estaba junto a ella ahora se ve como ella", vec![vestida(6, 0.7, &roja)]),
+            ("ropa distinta", vec![vestida(11, 0.3, &azul)]),
+            ("ropa a medias", vec![vestida(12, 0.3, &mezcla(&roja, &azul))]),
+            ("muy chica para ver la ropa", vec![chica]),
+        ];
+        for (que, objs) in casos {
+            let t0 = Instant::now();
+            let (mut f, .., mut t) = esperandola(t0);
+            for _ in 0..90 {
+                let paso = f.on_frame(&objs, ms(t0, t));
+                t += 33;
+                assert_eq!(paso, Step::default(), "{que}");
+            }
+            assert_eq!(f.phase(), Phase::Waiting, "{que}");
+        }
+    }
+
+    #[test]
+    fn esperandola_si_se_va_quien_se_le_parecia_la_reconoce() {
+        // Dos se ven como ella: nada. Se va una; cuando se olvida su ropa
+        // (`WAIT_FORGET`), la otra ya no deja dudas.
+        let t0 = Instant::now();
+        let (mut f, roja, _, mut t) = esperandola(t0);
+        for _ in 0..30 {
+            assert_eq!(f.on_frame(&[vestida(9, 0.3, &roja), vestida(10, 0.6, &roja)], ms(t0, t)).change, None);
+            t += 33;
+        }
+        let desde = t;
+        loop {
+            let paso = f.on_frame(&[vestida(9, 0.3, &roja)], ms(t0, t));
+            t += 33;
+            if paso.change.is_some() {
+                assert_eq!(paso.change, Some(Change::Reattached { new_id: 9 }));
+                break;
+            }
+            assert!(t - desde < 3000, "no la reconoció");
+        }
+        assert!(t - desde > WAIT_FORGET.as_millis() as u64);
+    }
+
     #[test]
     fn si_al_cruzarse_les_cambian_el_numero_sigue_a_la_misma_persona() {
         let t0 = Instant::now();
@@ -2197,6 +2837,10 @@ mod tests {
         commands: Vec<(u64, Command)>,
         /// Distancia real de la persona al centro (anchos de cuadro), por ms.
         errors: Vec<f32>,
+        /// Cuándo se dio por perdida (ms), si pasó.
+        lost_at: Option<u64>,
+        /// Velocidad real del pan (unidades por segundo), por ms.
+        speeds: Vec<f32>,
     }
 
     impl Sim {
@@ -2239,7 +2883,7 @@ mod tests {
     }
 
     /// Cómo se porta la cámara simulada.
-    #[derive(Clone, Copy)]
+    #[derive(Debug, Clone, Copy)]
     struct Cam {
         /// Cuánto corre la imagen respecto de la tabla (otra cámara, otro
         /// lente).
@@ -2274,6 +2918,30 @@ mod tests {
         guide: Guide,
         target: impl Fn(f32) -> f32,
     ) -> Sim {
+        simulate_scene(zoom, cam_kind, secs, guide, Scene::default(), target)
+    }
+
+    /// Lo que pasa en la escena además de dónde está la persona.
+    #[derive(Clone, Copy, Default)]
+    struct Scene {
+        /// Cada vez que vuelve a verse después de no verse, el detector le da
+        /// un número nuevo (BoT-SORT a veces conserva el de antes y a veces
+        /// no).
+        renumber: bool,
+        /// Entre estos milisegundos alguien la tapa: no se ve en ninguna
+        /// parte.
+        hidden: Option<(u64, u64)>,
+    }
+
+    /// Como `simulate_with`, con lo que pasa en la escena.
+    fn simulate_scene(
+        zoom: u16,
+        cam_kind: Cam,
+        secs: u64,
+        guide: Guide,
+        scene: Scene,
+        target: impl Fn(f32) -> f32,
+    ) -> Sim {
         let Cam { ratio, accel, lag } = cam_kind;
         let (gx, _) = guide.center();
         let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -2294,7 +2962,8 @@ mod tests {
         let mut pending: Vec<(u64, f32)> = Vec::new();
         let mut cam_at: Vec<f32> = Vec::new();
         let mut follow: Option<Follow> = None;
-        let mut sim = Sim { commands: Vec::new(), errors: Vec::new() };
+        let mut sim = Sim { commands: Vec::new(), errors: Vec::new(), lost_at: None, speeds: Vec::new() };
+        let (mut id, mut hidden) = (1u32, false);
         for t in 0..secs * 1000 {
             while pending.first().is_some_and(|(at, _)| *at <= t) {
                 want = pending.remove(0).1;
@@ -2307,21 +2976,35 @@ mod tests {
             }
             cam += vel / 1000.0;
             cam_at.push(cam);
+            sim.speeds.push(vel);
             sim.errors.push(0.5 + k * (target(t as f32 / 1000.0) - cam) - gx);
             if t % 33 != 0 || t < lag {
                 continue;
             }
             let seen = t - lag;
             let x = 0.5 + k * (target(seen as f32 / 1000.0) - cam_at[seen as usize]) + jitter();
-            let objs = if (0.05..=0.95).contains(&x) { vec![person(1, x, 0.5)] } else { vec![] };
+            let covered = scene.hidden.is_some_and(|(from, to)| (from..to).contains(&seen));
+            let visible = (0.05..=0.95).contains(&x) && !covered;
+            if visible && hidden && scene.renumber {
+                id += 1;
+            }
+            hidden = !visible;
+            let objs = if visible { vec![person(id, x, 0.5)] } else { vec![] };
             let now = t0 + Duration::from_millis(t);
+            if sim.lost_at.is_some() {
+                continue;
+            }
             let f = follow.get_or_insert_with(|| {
-                let mut f = Follow::start(&objs, 1, None, now).expect("empieza en pantalla");
+                let mut f = Follow::start(&objs, id, None, now).expect("empieza en pantalla");
                 f.set_zoom(zoom);
                 f.set_guide(guide);
                 f
             });
-            for c in f.on_frame(&objs, now).commands {
+            let step = f.on_frame(&objs, now);
+            if step.change == Some(Change::Lost) {
+                sim.lost_at = Some(t);
+            }
+            for c in step.commands {
                 let (at, v) = match c {
                     Command::Move(m) => (t + 150, motion_units(m).0),
                     Command::Stop => (t + 100, 0.0),
@@ -2334,6 +3017,111 @@ mod tests {
             }
         }
         sim
+    }
+
+    /// Como `simulate_scene`, pero en vertical: alguien quieto, centrado en
+    /// x, con lo de arriba (la cabeza) en `top` con la cámara donde empieza
+    /// (negativo: fuera del cuadro) y `height` de alto. El detector solo
+    /// encierra lo que se ve. Devuelve las órdenes y dónde quedó la cabeza
+    /// en cada milisegundo.
+    fn simulate_tilt(zoom: u16, cam_kind: Cam, secs: u64, guide: Guide, top: f32, height: f32) -> (Vec<(u64, Command)>, Vec<f32>) {
+        let Cam { ratio, accel, lag } = cam_kind;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut jitter = move || {
+            (0..3)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (seed >> 40) as f32 / (1u64 << 24) as f32
+                })
+                .sum::<f32>()
+                * 0.02
+                - 0.03
+        };
+        let t0 = Instant::now();
+        let k = image_per_unit(zoom) * ratio * TILT_IMAGE_RATIO;
+        let (mut cam, mut vel, mut want) = (0.0f32, 0.0f32, 0.0f32);
+        let mut pending: Vec<(u64, f32)> = Vec::new();
+        let mut cam_at: Vec<f32> = Vec::new();
+        let mut follow: Option<Follow> = None;
+        let (mut commands, mut tops) = (Vec::new(), Vec::new());
+        for t in 0..secs * 1000 {
+            while pending.first().is_some_and(|(at, _)| *at <= t) {
+                want = pending.remove(0).1;
+            }
+            if vel * want < 0.0 || want.abs() <= vel.abs() {
+                vel = if vel * want < 0.0 { 0.0 } else { want };
+            }
+            if want.abs() > vel.abs() {
+                vel += (want - vel).signum() * (accel / 1000.0).min((want - vel).abs());
+            }
+            cam += vel / 1000.0;
+            cam_at.push(cam);
+            tops.push(top - k * cam);
+            if t % 33 != 0 || t < lag {
+                continue;
+            }
+            let y = top - k * cam_at[(t - lag) as usize];
+            let (seen_top, seen_bottom) = ((y + jitter()).max(0.0), (y + height + jitter()).min(1.0));
+            let objs = if seen_bottom - seen_top > 0.05 {
+                vec![obj(1, 0.45, seen_top, 0.1, seen_bottom - seen_top)]
+            } else {
+                vec![]
+            };
+            let now = t0 + Duration::from_millis(t);
+            let f = follow.get_or_insert_with(|| {
+                let mut f = Follow::start(&objs, 1, None, now).expect("empieza en pantalla");
+                f.set_zoom(zoom);
+                f.set_guide(guide);
+                f
+            });
+            for c in f.on_frame(&objs, now).commands {
+                let (at, v) = match c {
+                    Command::Move(m) => (t + 150, motion_units(m).1),
+                    Command::Stop => (t + 100, 0.0),
+                    Command::RecallPreset(_) => continue,
+                };
+                pending.retain(|(a, _)| *a < at);
+                pending.push((at, v));
+                commands.push((t, c));
+            }
+        }
+        (commands, tops)
+    }
+
+    #[test]
+    fn no_deja_la_cabeza_fuera_del_cuadro() {
+        // José, 2026-12-07: de cerca, el pecho quedaba dentro del cuadro guía
+        // y la cabeza fuera. Con la caja cortada arriba (la cabeza fuera,
+        // más alta que el cuadro o justo en el borde), sube hasta que se ve
+        // con aire, sin ir y venir, y ahí se queda; también con un cuadro
+        // guía grande como el que tenía.
+        let grande = Guide { x: 0.24, y: 0.12, w: 0.42, h: 0.68 };
+        for guide in [Guide::default(), grande] {
+            for (top, height) in [(-0.2f32, 1.4f32), (-0.08, 1.1), (0.0, 0.9), (0.03, 0.7)] {
+                for zoom in ZOOMS {
+                    for cam in [MEASURED, Cam { lag: 600, ..MEASURED }, Cam { ratio: 0.5, ..MEASURED }] {
+                        let (commands, tops) = simulate_tilt(zoom, cam, 12, guide, top, height);
+                        let what = format!("{guide:?} cabeza en {top} alto {height} zoom {zoom:#06x} {cam:?}");
+                        let dirs: Vec<f32> = commands
+                            .iter()
+                            .filter_map(|(_, c)| match c {
+                                Command::Move(m) => Some(motion_units(*m).1).filter(|v| *v != 0.0).map(f32::signum),
+                                _ => None,
+                            })
+                            .collect();
+                        let vueltas = dirs.windows(2).filter(|w| w[0] != w[1]).count();
+                        assert_eq!(vueltas, 0, "{what}: {commands:?}");
+                        // La cabeza entra con aire a los 2.5 s como mucho, y no vuelve a salir.
+                        let entra = tops.iter().rposition(|v| *v < 0.03).map_or(0, |i| i + 1);
+                        assert!(entra <= 2500, "{what}: entró a los {entra} ms ({commands:?})");
+                        let fin = *tops.last().unwrap();
+                        assert!(fin <= 0.45, "{what}: la cabeza quedó en {fin} ({commands:?})");
+                        let quieta = commands.iter().all(|(t, c)| *t < 10_000 || !matches!(c, Command::Move(_)));
+                        assert!(quieta, "{what}: {commands:?}");
+                    }
+                }
+            }
+        }
     }
 
     const ZOOMS: [u16; 5] = [0x0000, 0x1072, 0x2000, 0x3000, 0x4000];
@@ -2455,6 +3243,173 @@ mod tests {
                 assert!(sim.reversals() <= 1, "{what}: {:?}", sim.commands);
                 assert!(sim.final_error() < NEAR_CENTER, "{what}: quedó a {}", sim.final_error());
                 sim.assert_rate_ok(&what);
+            }
+        }
+    }
+
+    #[test]
+    fn si_sale_por_un_costado_la_busca_hacia_ahi() {
+        let t0 = Instant::now();
+        for (cx, lado) in [(0.95, PtzDirection::Right), (0.05, PtzDirection::Left)] {
+            // La caja toca el borde: sale por ahí. Pasados los STOP_AFTER en
+            // que antes se detenía, sigue girando hacia ese lado.
+            let objs = [person(1, cx, 0.5)];
+            let mut f = Follow::start(&objs, 1, None, t0).unwrap();
+            f.set_zoom(0x1072);
+            f.on_frame(&objs, t0);
+            let mut ordenes = Vec::new();
+            for t in (33..450).step_by(33) {
+                ordenes.extend(f.on_frame(&[], ms(t0, t)).commands);
+            }
+            assert!(!ordenes.contains(&Command::Stop), "{ordenes:?}");
+            assert!(matches!(f.sent, Sent::Moving(m) if m.direction == lado), "{:?}", f.sent);
+            assert_eq!(f.phase(), Phase::Searching);
+            // Sin imagen no la busca: girar a ciegas no la encontraría.
+            assert_eq!(f.on_tick(ms(t0, 450), ms(t0, 900)).commands, vec![Command::Stop]);
+        }
+    }
+
+    #[test]
+    fn la_busca_un_rato_y_despues_la_espera_quieta() {
+        let t0 = Instant::now();
+        let objs = [person(1, 0.95, 0.5)];
+        let mut f = Follow::start(&objs, 1, Some(4), t0).unwrap();
+        f.set_zoom(0x1072);
+        f.on_frame(&objs, t0);
+        let mut t = 33;
+        while f.is_moving() && t < 4000 {
+            f.on_frame(&[], ms(t0, t));
+            t += 33;
+        }
+        // Deja de girar a más tardar a los SEARCH_FOR (antes si, caminando
+        // como iba, ya la habría dejado atrás), y la espera.
+        assert!(t <= SEARCH_FOR.as_millis() as u64 + 33, "giró hasta {t}");
+        assert_eq!(f.phase(), Phase::Searching);
+        while t < 3900 {
+            assert!(f.on_frame(&[], ms(t0, t)).commands.is_empty());
+            t += 33;
+        }
+        let paso = f.on_frame(&[], ms(t0, 4100));
+        assert_eq!(paso.change, Some(Change::Lost));
+        assert_eq!(paso.commands, vec![Command::RecallPreset(4)]);
+    }
+
+    #[test]
+    fn al_volver_a_verla_recuerda_a_que_velocidad_iba() {
+        let t0 = Instant::now();
+        let mut f = Follow::start(&[person(1, 0.3, 0.5)], 1, None, t0).unwrap();
+        f.set_zoom(0x1072);
+        f.sent = Sent::Stopped;
+        // Camina a 0.3 del cuadro por segundo, se la deja de ver un segundo y
+        // vuelve: hasta tener cuadros nuevos suficientes, va a lo de antes.
+        for i in 0..20u64 {
+            f.last_box = BBox::of(&person(1, 0.3 + 0.3 * (i as f32 * 0.033), 0.5));
+            f.add_sample(ms(t0, 400 + 33 * i));
+        }
+        let antes = f.person_velocity().0;
+        assert!(antes > 0.2, "{antes}");
+        f.add_sample(ms(t0, 2000));
+        assert_eq!(f.samples.len(), 1);
+        assert_eq!(f.person_velocity().0, antes);
+        // Si al cruzarse les intercambian los números, lo de antes no vale:
+        // pudo ser de la otra persona.
+        let (mut f, roja, azul, mut t) = roja_y_azul(t0);
+        f.velocity_before = Some((0.5, 0.0));
+        for _ in 0..LOOK_CONFIRM {
+            f.on_frame(&[vestida(6, 0.3, &roja), vestida(5, 0.7, &azul)], ms(t0, t));
+            t += 33;
+        }
+        assert_eq!(f.target_id(), 6);
+        assert_eq!(f.velocity_before, None);
+    }
+
+    /// Camina `paso` anchos de cuadro por segundo desde el segundo 1 durante
+    /// `secs` segundos, y se detiene.
+    fn walk(zoom: u16, paso: f32, secs: f32) -> impl Fn(f32) -> f32 {
+        let k = image_per_unit(zoom);
+        move |t: f32| (t.clamp(1.0, 1.0 + secs) - 1.0) * paso / k
+    }
+
+    #[test]
+    fn acompana_sin_parar_a_quien_camina_despacio() {
+        // José, 2026-12-07: al seguirla hace pausas, mueve la cámara a
+        // saltos. Ya alcanzada, a quien caminaba a menos de 0.2 anchos por
+        // segundo la alcanzaba, paraba, esperaba al video y volvía a
+        // arrancar. Ahora la acompaña sin parar; con mucho zoom, desde lo
+        // que la velocidad 1 permite (más despacio, la cámara se le
+        // adelanta: tiene que parar).
+        for (zoom, desde) in [(0x0000u16, 0.1f32), (0x1072, 0.1), (0x2000, 0.15), (0x3000, 0.2)] {
+            for paso in [0.1f32, 0.15, 0.2, 0.3, 0.5].into_iter().filter(|p| *p >= desde) {
+                let sim = simulate(zoom, 1.0, 12, walk(zoom, paso, 10.0));
+                // Del segundo 3 al 11: ya la alcanzó y sigue caminando.
+                let tramo = &sim.speeds[3000..11000];
+                let paradas = tramo.windows(2).filter(|w| w[0] != 0.0 && w[1] == 0.0).count();
+                let peor = sim.errors[3000..11000].iter().fold(0.0f32, |a, e| a.max(e.abs()));
+                let what = format!("zoom {zoom:#06x} paso {paso}");
+                assert_eq!(paradas, 0, "{what}: {:?}", sim.commands);
+                assert!(peor < 0.25, "{what}: se alejó {peor}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_la_pierde_si_sale_rapido_del_cuadro() {
+        // José, 2026-12-07: si la persona sale rápido del cuadro, se pierde.
+        // Con 0.4 s de atraso del video, quien camina rápido sale antes de
+        // que la cámara alcance a girar; la cámara se detenía y la daba por
+        // perdida (antes de buscarla hacia donde salió, desde 0.8 anchos por
+        // segundo con cualquier zoom). Al volver a verla puede tener el
+        // mismo número o uno nuevo. Con el zoom más abierto, a un ancho por
+        // segundo la cámara no gira tan rápido: no se prueba.
+        for renumber in [false, true] {
+            for paso in [0.6, 0.8, 1.0] {
+                for zoom in ZOOMS.into_iter().filter(|z| paso < 1.0 || *z > 0) {
+                    let scene = Scene { renumber, hidden: None };
+                    let sim = simulate_scene(zoom, MEASURED, 14, Guide::default(), scene, walk(zoom, paso, 3.0));
+                    let what = format!("paso {paso} zoom {zoom:#06x} número nuevo {renumber}");
+                    assert_eq!(sim.lost_at, None, "{what}: {:?}", sim.commands);
+                    assert!(sim.final_error() < NEAR_CENTER, "{what}: quedó a {}", sim.final_error());
+                    assert!(sim.reversals() <= 3, "{what}: {:?}", sim.commands);
+                    sim.assert_rate_ok(&what);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn si_sale_y_se_detiene_la_encuentra_sin_pasarse() {
+        for paso in [0.8, 1.0, 1.4] {
+            for secs in [0.6, 0.9] {
+                for zoom in ZOOMS {
+                    let sim = simulate_scene(zoom, MEASURED, 12, Guide::default(), Scene::default(), walk(zoom, paso, secs));
+                    let what = format!("paso {paso} por {secs} s zoom {zoom:#06x}");
+                    assert_eq!(sim.lost_at, None, "{what}: {:?}", sim.commands);
+                    assert!(sim.final_error() < NEAR_CENTER, "{what}: quedó a {}", sim.final_error());
+                    assert!(sim.reversals() <= 1, "{what}: {:?}", sim.commands);
+                    sim.assert_rate_ok(&what);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn si_la_tapan_junto_al_borde_no_gira_hasta_perderla() {
+        // Quieta junto al borde, alguien la tapa 2 s: puede parecer que
+        // salió del cuadro, pero la cámara no gira tanto como para dejarla
+        // fuera del otro lado.
+        for x in [0.9, 0.93] {
+            for ratio in [1.0, 1.4] {
+                for zoom in ZOOMS {
+                    let k = image_per_unit(zoom) * ratio;
+                    let scene = Scene { renumber: false, hidden: Some((600, 2600)) };
+                    let cam = Cam { ratio, ..MEASURED };
+                    let sim = simulate_scene(zoom, cam, 10, Guide::default(), scene, move |_| (x - 0.5) / k);
+                    let what = format!("en {x} zoom {zoom:#06x} x{ratio}");
+                    assert_eq!(sim.lost_at, None, "{what}: {:?}", sim.commands);
+                    assert!(sim.worst_error() < 0.45, "{what}: se alejó {}", sim.worst_error());
+                    assert!(sim.final_error() < NEAR_CENTER, "{what}: quedó a {}", sim.final_error());
+                    assert!(sim.reversals() <= 2, "{what}: {:?}", sim.commands);
+                }
             }
         }
     }

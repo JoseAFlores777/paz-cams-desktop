@@ -1,6 +1,8 @@
 import { NavLink, Outlet, useLocation } from "react-router-dom";
+import logo from "../assets/logo.png";
 import { Icon } from "./Icon";
 import type { IconName } from "./Icon";
+import { SafeShot } from "./SafeShot";
 
 const LINKS: { to: string; label: string; icon: IconName }[] = [
   { to: "/live", label: "En vivo", icon: "live" },
@@ -16,9 +18,12 @@ export function Layout() {
   return (
     <div className="layout">
       <aside className="sidebar">
-        <div className="brand">
-          <Icon name="camera" size={22} />
-          <span>Paz Cams</span>
+        <div className="brand" title="El Calvario Studio">
+          <img className="brand__logo" src={logo} alt="Iglesia Bautista El Calvario" />
+          <div className="brand__name">
+            <strong>El Calvario</strong>
+            <small>Studio</small>
+          </div>
         </div>
         <nav aria-label="Secciones">
           {LINKS.map((l) => (
@@ -35,6 +40,7 @@ export function Layout() {
             </NavLink>
           ))}
         </nav>
+        <SafeShot />
       </aside>
       <main className="main">
         <Outlet />

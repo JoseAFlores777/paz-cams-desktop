@@ -1,4 +1,4 @@
-# Compila Paz Cams para Windows de punta a punta: go2rtc, el modelo, el
+# Compila El Calvario Studio para Windows de punta a punta: go2rtc, el modelo, el
 # detector y los instaladores. Lo mismo corre en GitHub Actions
 # (.github/workflows/windows.yml).
 #

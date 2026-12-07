@@ -35,12 +35,15 @@ pub struct Go2rtcManager {
 
 struct Inner {
     process: Option<CommandChild>,
+    /// Sube en cada arranque: el aviso de que terminó un go2rtc viejo (tras
+    /// reiniciarlo) no debe borrar al nuevo.
+    generation: u64,
 }
 
 impl Go2rtcManager {
     pub fn new(app: AppHandle, config_path: PathBuf) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(Inner { process: None })),
+            inner: Arc::new(Mutex::new(Inner { process: None, generation: 0 })),
             app,
             config_path,
         }
@@ -68,6 +71,12 @@ impl Go2rtcManager {
             ]);
 
         let (mut rx, child) = cmd.spawn().context("No se pudo lanzar go2rtc")?;
+        let generation = {
+            let mut inner = self.inner.lock();
+            inner.generation += 1;
+            inner.generation
+        };
+        let inner = self.inner.clone();
 
         tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
@@ -86,6 +95,12 @@ impl Go2rtcManager {
                             "[go2rtc] terminado (code={:?}, signal={:?})",
                             payload.code, payload.signal
                         );
+                        // Si se cerró solo, que `start` lo vuelva a lanzar en
+                        // vez de creer que sigue corriendo.
+                        let mut inner = inner.lock();
+                        if inner.generation == generation {
+                            inner.process = None;
+                        }
                         break;
                     }
                     _ => {}
@@ -153,6 +168,16 @@ impl Go2rtcManager {
         Ok(())
     }
 
+    /// Cierra go2rtc y lo vuelve a lanzar con las cámaras de ahora. Para
+    /// cuando se traba (ver CLAUDE.md): el detector y el seguimiento leen la
+    /// cámara directo y no se cortan.
+    pub async fn restart(&self, cameras: &[Camera]) -> Result<()> {
+        self.stop();
+        // Que suelte los puertos antes de abrirlos otra vez.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        self.start(cameras).await
+    }
+
     pub fn stop(&self) {
         if let Some(child) = self.inner.lock().process.take() {
             let _ = child.kill();
@@ -182,7 +207,7 @@ impl Go2rtcManager {
 /// LAN no hace falta, retrasaba cada answer ~5 s y metía la IP pública en el SDP.
 fn build_config(cameras: &[Camera]) -> String {
     let mut yaml = String::from(
-        "# Generado automáticamente por Paz Cams. NO EDITAR MANUALMENTE.\n\
+        "# Generado automáticamente por El Calvario Studio. NO EDITAR MANUALMENTE.\n\
          api:\n  listen: \"127.0.0.1:1984\"\n\n\
          webrtc:\n  listen: \":8555\"\n  candidates:\n    - 127.0.0.1:8555\n  ice_servers: []\n\n\
          rtsp:\n  listen: \"127.0.0.1:8554\"\n\n\

@@ -3,6 +3,10 @@ import type { PtzDirection } from "../types";
 
 interface JoystickProps {
   disabled?: boolean;
+  /** Tope de velocidad (VISCA: paneo 1–24, inclinación 1–20). Más bajo en
+   *  modo Suave. */
+  maxPan?: number;
+  maxTilt?: number;
   onMove: (
     direction: PtzDirection | null,
     panSpeed: number,
@@ -11,14 +15,20 @@ interface JoystickProps {
   onRelease: () => void;
 }
 
-export function PtzJoystick({ disabled, onMove, onRelease }: JoystickProps) {
+const MAX_R = 60;
+const DEAD_ZONE = 0.25;
+
+/** Velocidad para lo que se empuja en un eje (0 a 1): en curva, para que
+ *  cerca del centro haya movimientos lentos y finos y al fondo, rápidos. */
+function speedFor(push: number, max: number): number {
+  return Math.max(1, Math.min(max, Math.round(1 + (max - 1) * push * push)));
+}
+
+export function PtzJoystick({ disabled, maxPan = 24, maxTilt = 20, onMove, onRelease }: JoystickProps) {
   const svgRef = useRef<SVGSVGElement>(null);
   const [knob, setKnob] = useState({ x: 100, y: 100 });
   const activeRef = useRef(false);
-  const lastDirRef = useRef<PtzDirection | null>(null);
-  const lastPanRef = useRef(0);
-  const MAX_R = 60;
-  const DEAD_ZONE = 0.25;
+  const lastRef = useRef<{ dir: PtzDirection | null; pan: number; tilt: number }>({ dir: null, pan: 0, tilt: 0 });
 
   const angleToDirection = (angle: number): PtzDirection => {
     const deg = (angle * 180) / Math.PI;
@@ -49,28 +59,35 @@ export function PtzJoystick({ disabled, onMove, onRelease }: JoystickProps) {
       });
 
       if (clamped < MAX_R * DEAD_ZONE) {
-        if (lastDirRef.current !== null) {
-          lastDirRef.current = null;
-          lastPanRef.current = 0;
+        if (lastRef.current.dir !== null) {
+          lastRef.current = { dir: null, pan: 0, tilt: 0 };
           onMove(null, 0, 0);
         }
         return;
       }
 
       const direction = angleToDirection(angle);
-      const magnitude = clamped / MAX_R;
-      const panSpeed = Math.max(1, Math.round(magnitude * 24));
-      const tiltSpeed = Math.max(1, Math.round(magnitude * 20));
+      // Cuánto se empuja, desde el borde de la zona muerta (0) hasta el fondo
+      // (1), y cuánto de eso va a cada eje: en diagonal la cámara sigue el
+      // ángulo del dedo, no solo el de las ocho direcciones.
+      const push = (clamped / MAX_R - DEAD_ZONE) / (1 - DEAD_ZONE);
+      const panSpeed = speedFor(push * Math.abs(Math.cos(angle)), maxPan);
+      const tiltSpeed = speedFor(push * Math.abs(Math.sin(angle)), maxTilt);
 
       // También si empuja más o menos en la misma dirección: si no, la
-      // cámara se queda a la velocidad con que empezó.
-      if (direction !== lastDirRef.current || Math.abs(panSpeed - lastPanRef.current) >= 3) {
-        lastDirRef.current = direction;
-        lastPanRef.current = panSpeed;
+      // cámara se queda a la velocidad con que empezó. Con un margen, para no
+      // mandar una orden por cada píxel.
+      const last = lastRef.current;
+      if (
+        direction !== last.dir ||
+        Math.abs(panSpeed - last.pan) >= 2 ||
+        Math.abs(tiltSpeed - last.tilt) >= 2
+      ) {
+        lastRef.current = { dir: direction, pan: panSpeed, tilt: tiltSpeed };
         onMove(direction, panSpeed, tiltSpeed);
       }
     },
-    [onMove],
+    [onMove, maxPan, maxTilt],
   );
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -90,8 +107,7 @@ export function PtzJoystick({ disabled, onMove, onRelease }: JoystickProps) {
     if (!activeRef.current) return;
     activeRef.current = false;
     setKnob({ x: 100, y: 100 });
-    lastDirRef.current = null;
-    lastPanRef.current = 0;
+    lastRef.current = { dir: null, pan: 0, tilt: 0 };
     onRelease();
   };
 

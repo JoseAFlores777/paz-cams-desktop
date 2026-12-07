@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { slugify, uniqueSlug } from "../lib/labels";
+import { collectSettings, restoreSettings } from "../lib/settings";
+import { useCameraHealth } from "../hooks/useCameraHealth";
 import type { Camera } from "../types";
 import { DiscoveryModal } from "./DiscoveryModal";
 import { Icon } from "./Icon";
@@ -40,6 +42,124 @@ function validate(c: Camera): Errors {
   if (!port(c.rtsp_port)) errors.rtsp_port = "Entre 1 y 65535.";
   if (!port(c.visca_port)) errors.visca_port = "Entre 1 y 65535.";
   return errors;
+}
+
+/** «No contesta» junto al nombre, solo cuando la cámara no responde. */
+function HealthBadge({ camera }: { camera: Camera }) {
+  const health = useCameraHealth(camera);
+  if (health !== "no_reply") return null;
+  return (
+    <span
+      className="badge badge--danger"
+      title="No contesta a las órdenes de mover. Revisa que esté encendida y conectada a la red."
+    >
+      No contesta
+    </span>
+  );
+}
+
+const count = (n: number, one: string, many: string) => (n === 1 ? `1 ${one}` : `${n} ${many}`);
+
+/** Guardar y cargar cámaras, posiciones y ajustes de este equipo en un
+ *  archivo: para pasarlos a otra computadora o recuperarlos. */
+function BackupSection({ onImported }: { onImported: () => void }) {
+  const [withPasswords, setWithPasswords] = useState(false);
+  const [confirmImport, setConfirmImport] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+
+  const save = async () => {
+    setBusy(true);
+    setNote(null);
+    try {
+      const path = await api.exportBackup(withPasswords, collectSettings());
+      if (path) setNote({ tone: "ok", text: `Copia guardada en ${path}` });
+    } catch (e) {
+      console.error(e);
+      setNote({ tone: "error", text: `No se pudo guardar la copia. ${String(e)}` });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const load = async () => {
+    setConfirmImport(false);
+    setBusy(true);
+    setNote(null);
+    try {
+      const result = await api.importBackup();
+      if (!result) return;
+      restoreSettings(result.settings, result.summary.camera_ids);
+      const { cameras_added: added, cameras_updated: updated, presets } = result.summary;
+      const parts = [
+        added ? count(added, "cámara nueva", "cámaras nuevas") : "",
+        updated ? count(updated, "cámara actualizada", "cámaras actualizadas") : "",
+        presets ? count(presets, "posición guardada", "posiciones guardadas") : "",
+      ].filter(Boolean);
+      setNote({
+        tone: "ok",
+        text: parts.length ? `Copia cargada: ${parts.join(", ")}.` : "La copia no traía cámaras.",
+      });
+      onImported();
+    } catch (e) {
+      console.error(e);
+      setNote({ tone: "error", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="settings-section">
+      <h3>Copia de seguridad</h3>
+      <p className="hint">
+        Guarda las cámaras, sus posiciones y los ajustes de este equipo (plano seguro, modo Suave,
+        cuadro guía) en un archivo, para pasarlos a otra computadora o recuperarlos.
+      </p>
+      <label className="check">
+        <input type="checkbox" checked={withPasswords} onChange={(e) => setWithPasswords(e.target.checked)} />
+        <span>Incluir las contraseñas de las cámaras</span>
+      </label>
+      {withPasswords && (
+        <p className="hint">Quien tenga el archivo podrá leerlas: guárdalo en un lugar seguro.</p>
+      )}
+      <div className="settings-section__actions">
+        <button className="btn" onClick={save} disabled={busy}>
+          <Icon name="save" /> Guardar copia…
+        </button>
+        <button className="btn" onClick={() => setConfirmImport(true)} disabled={busy}>
+          <Icon name="upload" /> Cargar copia…
+        </button>
+      </div>
+      {note && (
+        <p className={note.tone === "error" ? "form-error" : "hint"} role="status">
+          {note.text}
+        </p>
+      )}
+
+      {confirmImport && (
+        <Modal
+          title="¿Cargar una copia de seguridad?"
+          onClose={() => setConfirmImport(false)}
+          actions={
+            <>
+              <button className="btn" onClick={() => setConfirmImport(false)}>
+                Cancelar
+              </button>
+              <button className="btn btn--primary" onClick={load}>
+                Elegir archivo…
+              </button>
+            </>
+          }
+        >
+          <p>
+            Las cámaras que ya están aquí se actualizan con lo de la copia, y sus posiciones con el mismo
+            número se reemplazan. Las demás cámaras y posiciones no se tocan.
+          </p>
+        </Modal>
+      )}
+    </section>
+  );
 }
 
 /** Si la base rechazó el identificador por repetido (una cámara borrada lo
@@ -168,7 +288,12 @@ export function SettingsPage() {
           <tbody>
             {cameras.map((cam) => (
               <tr key={cam.id}>
-                <td>{cam.name}</td>
+                <td>
+                  <span className="cell-with-badge">
+                    {cam.name}
+                    <HealthBadge camera={cam} />
+                  </span>
+                </td>
                 <td>{cam.location || <span className="muted">—</span>}</td>
                 <td>{cam.ip_address}</td>
                 <td>{cam.ptz_enabled ? "Sí" : "No"}</td>
@@ -195,6 +320,8 @@ export function SettingsPage() {
           </tbody>
         </table>
       )}
+
+      {cameras !== null && <BackupSection onImported={reload} />}
 
       {discovering && (
         <DiscoveryModal

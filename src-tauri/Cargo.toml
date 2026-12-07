@@ -1,8 +1,8 @@
 [package]
 name = "paz-cams-desktop"
 version = "0.1.0"
-description = "Camera management desktop app for Paz Ópticas"
-authors = ["Paz Ópticas"]
+description = "Camera management desktop app for Iglesia Bautista El Calvario"
+authors = ["Iglesia Bautista El Calvario"]
 edition = "2021"
 
 [lib]

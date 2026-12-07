@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { api } from "../lib/api";
 import { labelOf } from "../lib/labels";
+import { MOD_KEY, gentleKey, guideKey, safePresetKey } from "../lib/settings";
 import type {
   Camera,
   CameraPreset,
@@ -14,46 +15,57 @@ import { DEFAULT_GUIDE, GuideBox, clampGuide } from "./GuideBox";
 import { Icon } from "./Icon";
 import { Modal, isTypingOrModal } from "./Modal";
 import { PtzJoystick } from "./PtzJoystick";
+import { useCameraHealth } from "../hooks/useCameraHealth";
 import { useFollowState, useTrackerEvents, useTracks } from "../hooks/useTrackerEvents";
 import { WebRtcPlayer } from "./WebRtcPlayer";
 
-/** Preset al que va la cámara si pierde de vista a quien sigue. Se guarda
- *  por cámara en este equipo (no en la base). */
-function useLostPreset(cameraId: string | undefined) {
-  const key = cameraId ? `paz-cams:lost-preset:${cameraId}` : null;
-  const [value, setValue] = useState<number | null>(null);
-  useEffect(() => {
-    const saved = key ? localStorage.getItem(key) : null;
-    setValue(saved ? Number(saved) : null);
-  }, [key]);
+/** Plano seguro de la cámara (ver `safePresetKey`). Se guarda por cámara en
+ *  este equipo, no en la base. */
+function useSafePreset(cameraId: string) {
+  const key = safePresetKey(cameraId);
+  const [value, setValue] = useState<number | null>(() => {
+    const saved = Number(localStorage.getItem(key));
+    return Number.isInteger(saved) && saved > 0 ? saved : null;
+  });
   const save = (v: number | null) => {
     setValue(v);
-    if (!key) return;
     if (v === null) localStorage.removeItem(key);
     else localStorage.setItem(key, String(v));
   };
   return [value, save] as const;
 }
 
-/** Cuadro guía del seguimiento, por cámara en este equipo (como el preset
- *  de respaldo). `setLive` cambia lo que se ve mientras se arrastra; `save`
- *  lo guarda. */
-function useFollowGuide(cameraId: string | undefined) {
-  const key = cameraId ? `paz-cams:follow-guide:${cameraId}` : null;
-  const [value, setValue] = useState<FollowGuide>(DEFAULT_GUIDE);
-  useEffect(() => {
-    let saved: FollowGuide = DEFAULT_GUIDE;
+/** Modo Suave (ver `gentleKey`), por cámara en este equipo. */
+function useGentle(cameraId: string) {
+  const key = gentleKey(cameraId);
+  const [value, setValue] = useState(() => localStorage.getItem(key) === "1");
+  const toggle = useCallback(() => {
+    setValue((v) => {
+      if (v) localStorage.removeItem(key);
+      else localStorage.setItem(key, "1");
+      return !v;
+    });
+  }, [key]);
+  return [value, toggle] as const;
+}
+
+/** Cuadro guía del seguimiento, por cámara en este equipo (como el plano
+ *  seguro). `setLive` cambia lo que se ve mientras se arrastra; `save` lo
+ *  guarda. */
+function useFollowGuide(cameraId: string) {
+  const key = guideKey(cameraId);
+  const [value, setValue] = useState<FollowGuide>(() => {
     try {
-      const raw = key ? localStorage.getItem(key) : null;
-      if (raw) saved = clampGuide(JSON.parse(raw));
+      const raw = localStorage.getItem(key);
+      if (raw) return clampGuide(JSON.parse(raw));
     } catch {
       // Guardado roto: el de fábrica.
     }
-    setValue(saved);
-  }, [key]);
+    return DEFAULT_GUIDE;
+  });
   const save = (g: FollowGuide) => {
     setValue(g);
-    if (key) localStorage.setItem(key, JSON.stringify(g));
+    localStorage.setItem(key, JSON.stringify(g));
   };
   return [value, save, setValue] as const;
 }
@@ -90,10 +102,10 @@ function trackerProblem(raw: string): { level: "warn" | "error"; text: string } 
 
 /** Por qué se dejó de seguir, en palabras del operador (`reason` viene de
  *  `autotrack.rs` y de `commands.rs`). */
-function stopReason(reason: string, lostPresetName: string | null): string {
+function stopReason(reason: string, safeName: string | null): string {
   if (reason === "Se perdió de vista") {
-    return lostPresetName
-      ? `Se perdió de vista. La cámara fue a «${lostPresetName}».`
+    return safeName
+      ? `Se perdió de vista. La cámara fue a su plano seguro, «${safeName}».`
       : "Se perdió de vista. La cámara se quedó quieta.";
   }
   if (reason === "Control manual") return "Dejó de seguir: moviste la cámara.";
@@ -126,26 +138,88 @@ function arrowDirection(held: Set<string>): PtzDirection | null {
   return (v || h || null) as PtzDirection | null;
 }
 
+/** La tecla de número que se apretó, por su lugar en el teclado y no por la
+ *  letra que da: con Shift, «1» da «!». */
+function digitOf(code: string): number | null {
+  const m = /^(?:Digit|Numpad)([1-9])$/.exec(code);
+  return m ? Number(m[1]) : null;
+}
+
 const SHORTCUTS: [string[], string][] = [
   [["←", "↑", "→", "↓"], "Mover (con Shift, despacio)"],
   [["+", "−"], "Acercar y alejar"],
-  [["1", "…", "9"], "Ir a una posición guardada"],
-  [["H"], "Ir a inicio"],
+  [["1", "…", "9"], "Ir a la posición con ese número (con Shift, despacio)"],
+  [["H"], "Ir al plano seguro (si no hay, a inicio)"],
+  [["S"], "Modo Suave: todo despacio"],
+  [[MOD_KEY, "1", "…", "9"], "Cambiar de cámara"],
   [["Esc"], "Dejar de seguir"],
 ];
 
-/** El primer número de preset libre (la cámara guarda del 1 al 254). */
+/** Velocidades del joystick y las flechas: normales y en modo Suave. */
+const SPEED = { pan: 24, tilt: 20, arrowPan: 12, arrowTilt: 10 };
+const GENTLE = { pan: 8, tilt: 6, arrowPan: 4, arrowTilt: 3 };
+
+/** El primer número de posición libre (la cámara guarda del 1 al 254). Se
+ *  salta del 90 al 99: PTZOptics usa algunos para funciones especiales (el
+ *  95, por ejemplo, abre el menú en pantalla). */
 function nextFreePreset(presets: CameraPreset[]): number {
   const used = new Set(presets.map((p) => p.preset_number));
-  for (let n = 1; n <= 254; n++) if (!used.has(n)) return n;
+  for (let n = 1; n <= 254; n++) if ((n < 90 || n > 99) && !used.has(n)) return n;
   return 254;
 }
 
-type SaveDialog = { target: number | "new"; name: string };
+/** `commands.rs` descarta sin avisar una foto de más de 64 KB: se deja margen. */
+const MAX_SHOT_CHARS = 60_000;
 
+/** Captura del cuadro (320×180, JPEG) para reconocer la posición en la
+ *  cuadrícula: el doble de lo que mide la tarjeta, para que se vea nítida en
+ *  pantallas Retina. `null` si no hay video. */
+function snapshot(video: HTMLVideoElement | null): string | null {
+  if (!video || video.readyState < 2 || !video.videoWidth) return null;
+  const W = 320;
+  const H = 180;
+  const c = document.createElement("canvas");
+  c.width = W;
+  c.height = H;
+  const ctx = c.getContext("2d");
+  if (!ctx) return null;
+  // Llena el 16:9 aunque el video venga en otra proporción, como se ve.
+  const scale = Math.max(W / video.videoWidth, H / video.videoHeight);
+  const w = video.videoWidth * scale;
+  const h = video.videoHeight * scale;
+  ctx.drawImage(video, (W - w) / 2, (H - h) / 2, w, h);
+  try {
+    // Un cuadro con mucho detalle pesa más: se baja la calidad hasta que quepa.
+    for (const quality of [0.8, 0.65, 0.5, 0.35]) {
+      const url = c.toDataURL("image/jpeg", quality);
+      if (url.length <= MAX_SHOT_CHARS) return url;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Empieza así el error de `commands.rs` cuando la cámara rechaza la orden
+ *  (casi siempre: tiene encendido su propio seguimiento automático). */
+const CANNOT_OBEY = "La cámara no puede obedecer";
+
+/** `shot`: la captura que se va a guardar, tomada al abrir el diálogo para
+ *  que se vea antes de guardar. */
+type SaveDialog = { target: number | "new"; name: string; shot: string | null };
+type ControlNote = { tone: "error" | "ok"; text: string; ownTracking?: boolean };
+
+/** La página se arma de nuevo al cambiar de cámara: así no queda nada de la
+ *  anterior (errores, diálogos, teclas apretadas). */
 export function CameraDetailPage() {
   const { id } = useParams<{ id: string }>();
+  return id ? <CameraDetail key={id} id={id} /> : null;
+}
+
+function CameraDetail({ id }: { id: string }) {
+  const navigate = useNavigate();
   const [camera, setCamera] = useState<Camera | null>(null);
+  const [cameras, setCameras] = useState<Camera[]>([]);
   const [presets, setPresets] = useState<CameraPreset[]>([]);
   const [trackerOn, setTrackerOn] = useState(false);
   // El tracker tarda unos segundos en cargar el modelo y abrir el RTSP:
@@ -153,28 +227,33 @@ export function CameraDetailPage() {
   const [trackerReady, setTrackerReady] = useState(false);
   const [trackerError, setTrackerError] = useState<string | null>(null);
   const [followError, setFollowError] = useState<string | null>(null);
-  const [controlError, setControlError] = useState<string | null>(null);
-  const [lostPreset, setLostPreset] = useLostPreset(id);
+  const [controlNote, setControlNote] = useState<ControlNote | null>(null);
+  const [safePreset, setSafePreset] = useSafePreset(id);
+  const [gentle, toggleGentle] = useGentle(id);
   const [guide, saveGuide, setGuideLive] = useFollowGuide(id);
   const [saveDialog, setSaveDialog] = useState<SaveDialog | null>(null);
   const [showHelp, setShowHelp] = useState(false);
   const [videoNote, setVideoNote] = useState<string | null>(null);
+  const videoEl = useRef<HTMLVideoElement | null>(null);
 
+  const health = useCameraHealth(camera);
   const objects = useTracks(camera?.slug ?? "");
   const follow = useFollowState(camera?.id, camera?.slug);
   const following = follow !== null && follow.state !== "idle";
+  // Se perdió y se la espera: la cámara no la está siguiendo todavía.
+  const waiting = follow?.state === "waiting";
   // Las cajas grandes (gente cerca) abajo y las pequeñas encima: así se
   // puede tocar a alguien del fondo aunque quede dentro de otra caja.
   const boxes = useMemo(
     () => [...objects].sort((a, b) => b.w * b.h - a.w * a.h),
     [objects],
   );
-  const moveDebounce = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const speed = gentle ? GENTLE : SPEED;
 
   useEffect(() => {
-    if (!id) return;
     api.getCamera(id).then((c) => c && setCamera(c));
     api.listPresets(id).then(setPresets);
+    api.listCameras().then(setCameras).catch(console.error);
     api.isTrackerRunning(id).then((running) => {
       setTrackerOn(running);
       setTrackerReady(running);
@@ -200,32 +279,68 @@ export function CameraDetailPage() {
   useTrackerEvents(onTrackerEvent);
 
   // Los fallos al mover la cámara se ven un momento debajo de los controles.
+  // Los de `commands.rs` ya vienen dichos para el operador.
   const reportControl = useCallback((e: unknown) => {
     console.error(e);
-    setControlError("La cámara no recibió la orden. Revisa que esté conectada.");
+    const msg = String(e);
+    setControlNote({
+      tone: "error",
+      text: msg.startsWith("La cámara") ? msg : "La cámara no recibió la orden. Revisa que esté conectada.",
+      ownTracking: msg.startsWith(CANNOT_OBEY),
+    });
   }, []);
   useEffect(() => {
-    if (!controlError) return;
-    const t = setTimeout(() => setControlError(null), 6000);
+    if (!controlNote) return;
+    const t = setTimeout(() => setControlNote(null), controlNote.ownTracking ? 15000 : 6000);
     return () => clearTimeout(t);
-  }, [controlError]);
+  }, [controlNote]);
 
+  const turnOffOwnTracking = async () => {
+    if (!camera) return;
+    try {
+      await api.cameraOwnTrackingOff(camera.id);
+      setControlNote({ tone: "ok", text: "Listo: se apagó el seguimiento propio de la cámara. Vuelve a intentar." });
+    } catch (e) {
+      console.error(e);
+      setControlNote({ tone: "error", text: "No se pudo apagar. Avisa al encargado técnico." });
+    }
+  };
+
+  // Joystick: la primera orden sale enseguida y las siguientes como mucho
+  // cada 60 ms, siempre con la última posición del dedo.
+  const pendingMove = useRef<[PtzDirection, number, number] | null>(null);
+  const moveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastMoveAt = useRef(0);
   const handleMove = useCallback(
     (direction: PtzDirection | null, panSpeed: number, tiltSpeed: number) => {
       if (!camera) return;
       if (direction === null) {
+        pendingMove.current = null;
+        if (moveTimer.current) clearTimeout(moveTimer.current);
+        moveTimer.current = null;
         api.ptzStop(camera.id).catch(reportControl);
         return;
       }
-      if (moveDebounce.current) clearTimeout(moveDebounce.current);
-      moveDebounce.current = setTimeout(() => {
-        api.ptzMove(camera.id, direction, panSpeed, tiltSpeed).catch(reportControl);
-      }, 30);
+      pendingMove.current = [direction, panSpeed, tiltSpeed];
+      const flush = () => {
+        moveTimer.current = null;
+        const m = pendingMove.current;
+        if (!m) return;
+        pendingMove.current = null;
+        lastMoveAt.current = Date.now();
+        api.ptzMove(camera.id, m[0], m[1], m[2]).catch(reportControl);
+      };
+      const wait = 60 - (Date.now() - lastMoveAt.current);
+      if (wait <= 0) flush();
+      else if (!moveTimer.current) moveTimer.current = setTimeout(flush, wait);
     },
     [camera, reportControl],
   );
 
   const handleRelease = useCallback(() => {
+    pendingMove.current = null;
+    if (moveTimer.current) clearTimeout(moveTimer.current);
+    moveTimer.current = null;
     if (camera) api.ptzStop(camera.id).catch(reportControl);
   }, [camera, reportControl]);
 
@@ -251,11 +366,11 @@ export function CameraDetailPage() {
     }
   };
 
-  // Si el preset de respaldo se borró de la lista, no se usa.
-  const fallback = presets.find((p) => p.preset_number === lostPreset) ?? null;
+  // Si el plano seguro se borró de la lista, no se usa.
+  const safe = presets.find((p) => p.preset_number === safePreset) ?? null;
 
-  const changeLostPreset = (value: number | null) => {
-    setLostPreset(value);
+  const changeSafePreset = (value: number | null) => {
+    setSafePreset(value);
     // Vale también para quien se está siguiendo ahora.
     if (camera) api.setFollowLostPreset(camera.id, value).catch(console.error);
   };
@@ -264,7 +379,7 @@ export function CameraDetailPage() {
     if (!camera) return;
     setFollowError(null);
     try {
-      await api.followTarget(camera.id, trackId, fallback?.preset_number ?? null, guide);
+      await api.followTarget(camera.id, trackId, safe?.preset_number ?? null, guide);
     } catch (e) {
       setFollowError(String(e));
     }
@@ -283,20 +398,23 @@ export function CameraDetailPage() {
     if (camera) api.releaseTarget(camera.id).catch(console.error);
   }, [camera]);
 
+  /** `slow`: despacio aunque no esté en modo Suave (Shift). */
   const recall = useCallback(
-    (p: CameraPreset) => {
-      if (camera) api.recallPreset(camera.id, p.preset_number).catch(reportControl);
+    (p: CameraPreset, slow = false) => {
+      if (camera) api.recallPreset(camera.id, p.preset_number, gentle || slow).catch(reportControl);
     },
-    [camera, reportControl],
+    [camera, gentle, reportControl],
   );
   const goHome = useCallback(() => {
-    if (camera) api.ptzHome(camera.id).catch(reportControl);
-  }, [camera, reportControl]);
+    if (!camera) return;
+    if (safe) recall(safe);
+    else api.ptzHome(camera.id).catch(reportControl);
+  }, [camera, safe, recall, reportControl]);
 
   // Por qué se dejó de seguir: queda en el panel y se ve unos segundos
   // sobre el video, donde está mirando el operador.
   const reasonText =
-    follow?.state === "idle" && follow.reason ? stopReason(follow.reason, fallback?.name ?? null) : null;
+    follow?.state === "idle" && follow.reason ? stopReason(follow.reason, safe?.name ?? null) : null;
   useEffect(() => {
     setVideoNote(reasonText);
     if (!reasonText) return;
@@ -306,16 +424,21 @@ export function CameraDetailPage() {
 
   // Atajos de teclado. Se leen por referencia para no rearmarlos (y perder
   // las flechas apretadas) cada vez que cambia algo.
-  const live = useRef({ presets, following, releaseFollow, recall, goHome, reportControl });
-  live.current = { presets, following, releaseFollow, recall, goHome, reportControl };
+  const live = useRef({
+    presets, cameras, following, gentle, releaseFollow, recall, goHome, reportControl, toggleGentle, navigate,
+  });
+  live.current = {
+    presets, cameras, following, gentle, releaseFollow, recall, goHome, reportControl, toggleGentle, navigate,
+  };
   useEffect(() => {
     if (!camera) return;
     const held = new Set<string>();
     let zooming = false;
-    const send = (slow: boolean) => {
+    const send = (shift: boolean) => {
       const d = arrowDirection(held);
       const r = live.current.reportControl;
-      if (d) api.ptzMove(camera.id, d, slow ? 4 : 12, slow ? 3 : 10).catch(r);
+      const s = shift || live.current.gentle ? GENTLE : SPEED;
+      if (d) api.ptzMove(camera.id, d, s.arrowPan, s.arrowTilt).catch(r);
       else api.ptzStop(camera.id).catch(r);
     };
     const stopAll = () => {
@@ -329,7 +452,18 @@ export function CameraDetailPage() {
       }
     };
     const onDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || isTypingOrModal(e)) return;
+      if (isTypingOrModal(e)) return;
+      // ⌘1…9 (Ctrl en Windows): cambiar de cámara, en el orden de En vivo.
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
+        const n = digitOf(e.code);
+        const target = n ? live.current.cameras[n - 1] : undefined;
+        if (target) {
+          e.preventDefault();
+          if (target.id !== camera.id) live.current.navigate(`/cameras/${target.id}`);
+        }
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "Escape") {
         if (live.current.following) live.current.releaseFollow();
         return;
@@ -344,17 +478,22 @@ export function CameraDetailPage() {
       }
       if (e.repeat) return;
       const r = live.current.reportControl;
+      const n = digitOf(e.code);
       if (e.key === "+" || e.key === "=") {
         zooming = true;
-        api.ptzZoomIn(camera.id).catch(r);
+        api.ptzZoomIn(camera.id, live.current.gentle).catch(r);
       } else if (e.key === "-" || e.key === "_") {
         zooming = true;
-        api.ptzZoomOut(camera.id).catch(r);
+        api.ptzZoomOut(camera.id, live.current.gentle).catch(r);
       } else if (e.key === "h" || e.key === "H" || e.key === "Home") {
         live.current.goHome();
-      } else if (/^[1-9]$/.test(e.key)) {
-        const p = live.current.presets[Number(e.key) - 1];
-        if (p) live.current.recall(p);
+      } else if (e.key === "s" || e.key === "S") {
+        live.current.toggleGentle();
+      } else if (n) {
+        // Por su número, no por su lugar en la lista: así la tecla de cada
+        // posición no cambia si se borra otra.
+        const p = live.current.presets.find((x) => x.preset_number === n);
+        if (p) live.current.recall(p, e.shiftKey);
       }
     };
     const onUp = (e: KeyboardEvent) => {
@@ -377,11 +516,15 @@ export function CameraDetailPage() {
     };
   }, [camera]);
 
+  const openSave = () => setSaveDialog({ target: "new", name: "", shot: snapshot(videoEl.current) });
+  const retakeShot = () =>
+    setSaveDialog((d) => (d ? { ...d, shot: snapshot(videoEl.current) ?? d.shot } : d));
+
   const savePreset = async () => {
     if (!camera || !saveDialog || !saveDialog.name.trim()) return;
     const num = saveDialog.target === "new" ? nextFreePreset(presets) : saveDialog.target;
     try {
-      const p = await api.savePreset(camera.id, num, saveDialog.name.trim());
+      const p = await api.savePreset(camera.id, num, saveDialog.name.trim(), saveDialog.shot);
       setPresets((prev) =>
         [...prev.filter((x) => x.preset_number !== num), p].sort(
           (a, b) => a.preset_number - b.preset_number,
@@ -390,7 +533,14 @@ export function CameraDetailPage() {
       setSaveDialog(null);
     } catch (e) {
       console.error(e);
-      setControlError("No se pudo guardar la posición. Revisa que la cámara esté conectada.");
+      const msg = String(e);
+      setControlNote({
+        tone: "error",
+        text: msg.startsWith("La cámara")
+          ? `No se guardó la posición. ${msg}`
+          : "No se pudo guardar la posición. Revisa que la cámara esté conectada.",
+        ownTracking: msg.startsWith(CANNOT_OBEY),
+      });
       setSaveDialog(null);
     }
   };
@@ -399,7 +549,7 @@ export function CameraDetailPage() {
     try {
       await api.deletePreset(p.id);
       setPresets((prev) => prev.filter((x) => x.id !== p.id));
-      if (lostPreset === p.preset_number) changeLostPreset(null);
+      if (safePreset === p.preset_number) changeSafePreset(null);
     } catch (e) {
       console.error(e);
     }
@@ -413,6 +563,7 @@ export function CameraDetailPage() {
       ? presets.find((p) => p.preset_number === saveDialog.target) ?? null
       : null;
   const problem = trackerError ? trackerProblem(trackerError) : null;
+  const nextNumber = nextFreePreset(presets);
 
   return (
     <div className="page">
@@ -423,6 +574,42 @@ export function CameraDetailPage() {
           </Link>
           <h2>{camera.name}</h2>
           {camera.location && <span className="page__subtitle">{camera.location}</span>}
+          {health === "no_reply" && (
+            <span
+              className="badge badge--danger"
+              title="No contesta a las órdenes de mover. Revisa que esté encendida y conectada a la red."
+            >
+              No contesta
+            </span>
+          )}
+        </div>
+        <div className="page__actions">
+          {camera.ptz_enabled && (
+            <button
+              className="btn btn--small toggle"
+              aria-pressed={gentle}
+              onClick={toggleGentle}
+              title="Modo Suave: todo se mueve despacio, para cuando la cámara está al aire (tecla S)"
+            >
+              Suave <kbd>S</kbd>
+            </button>
+          )}
+          {cameras.length > 1 && (
+            <select
+              className="camera-switch"
+              value={camera.id}
+              aria-label="Cambiar de cámara"
+              title={`Cambiar de cámara (${MOD_KEY}1…9)`}
+              onChange={(e) => navigate(`/cameras/${e.target.value}`)}
+            >
+              {cameras.map((c, i) => (
+                <option key={c.id} value={c.id}>
+                  {i < 9 ? `${i + 1} · ` : ""}
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
       </div>
 
@@ -430,7 +617,7 @@ export function CameraDetailPage() {
         <div className="detail__main">
           <div className="detail__stage">
             <div className="detail__video">
-              <WebRtcPlayer slug={camera.slug} />
+              <WebRtcPlayer slug={camera.slug} videoRef={videoEl} canRestart />
               {boxes.map((o) => {
                 const isTarget = following && follow?.target_id === o.id;
                 const kind = o.label === "person" ? null : labelOf(o.label);
@@ -442,7 +629,7 @@ export function CameraDetailPage() {
                     className={[
                       "track-box",
                       isTarget ? "track-box--followed" : "",
-                      following && !isTarget ? "track-box--dim" : "",
+                      following && !waiting && !isTarget ? "track-box--dim" : "",
                       o.y < 0.06 ? "track-box--tag-inside" : "",
                     ].join(" ")}
                     style={{
@@ -468,7 +655,7 @@ export function CameraDetailPage() {
                   onChange={setGuideLive}
                   onCommit={commitGuide}
                   aim={followed ? aimPoint(followed) : null}
-                  active={following}
+                  active={following && !waiting}
                 />
               )}
               {following && follow ? (
@@ -477,6 +664,10 @@ export function CameraDetailPage() {
                   {follow.state === "following" ? (
                     <>
                       Siguiendo · <kbd>Esc</kbd> para soltar
+                    </>
+                  ) : waiting ? (
+                    <>
+                      Esperando a que vuelva · <kbd>Esc</kbd> para cancelar
                     </>
                   ) : (
                     "Buscando…"
@@ -497,12 +688,17 @@ export function CameraDetailPage() {
             {camera.ptz_enabled ? (
               <>
                 <div className="controls-bar__ptz">
-                  <PtzJoystick onMove={handleMove} onRelease={handleRelease} />
+                  <PtzJoystick
+                    onMove={handleMove}
+                    onRelease={handleRelease}
+                    maxPan={speed.pan}
+                    maxTilt={speed.tilt}
+                  />
                   <div className="zoom-col">
                     <button
                       className="btn"
                       title="Acercar (tecla +)"
-                      onPointerDown={() => api.ptzZoomIn(camera.id).catch(reportControl)}
+                      onPointerDown={() => api.ptzZoomIn(camera.id, gentle).catch(reportControl)}
                       onPointerUp={() => api.ptzZoomStop(camera.id).catch(console.error)}
                       onPointerLeave={() => api.ptzZoomStop(camera.id).catch(console.error)}
                     >
@@ -511,48 +707,69 @@ export function CameraDetailPage() {
                     <button
                       className="btn"
                       title="Alejar (tecla −)"
-                      onPointerDown={() => api.ptzZoomOut(camera.id).catch(reportControl)}
+                      onPointerDown={() => api.ptzZoomOut(camera.id, gentle).catch(reportControl)}
                       onPointerUp={() => api.ptzZoomStop(camera.id).catch(console.error)}
                       onPointerLeave={() => api.ptzZoomStop(camera.id).catch(console.error)}
                     >
                       <Icon name="minus" /> Alejar
                     </button>
-                    <button className="btn" title="Ir a la posición de inicio (tecla H)" onClick={goHome}>
-                      <Icon name="home" /> Inicio
+                    <button
+                      className="btn"
+                      title={safe ? `Ir al plano seguro, «${safe.name}» (tecla H)` : "Ir a la posición de inicio (tecla H)"}
+                      onClick={goHome}
+                    >
+                      {safe ? (
+                        <>
+                          <Icon name="shield" /> Plano seguro
+                        </>
+                      ) : (
+                        <>
+                          <Icon name="home" /> Inicio
+                        </>
+                      )}
                     </button>
                   </div>
                 </div>
                 <div className="controls-bar__sep" />
-                <div className="presets">
-                  <div className="presets__head">
-                    <span className="presets__title">Posiciones guardadas</span>
-                    <button
-                      className="btn btn--ghost btn--small"
-                      onClick={() => setSaveDialog({ target: "new", name: "" })}
+                <div className="controls-bar__info">
+                  {controlNote ? (
+                    <div
+                      className={controlNote.tone === "error" ? "form-error control-note" : "hint control-note"}
+                      role="status"
                     >
-                      <Icon name="plus" size={14} /> Guardar posición
-                    </button>
-                  </div>
-                  {presets.length > 0 ? (
-                    <div className="presets__list">
-                      {presets.map((p, i) => (
-                        <button
-                          key={p.id}
-                          className="btn"
-                          onClick={() => recall(p)}
-                          title={i < 9 ? `Ir a «${p.name}» (tecla ${i + 1})` : `Ir a «${p.name}»`}
-                        >
-                          {i < 9 && <kbd>{i + 1}</kbd>}
-                          {p.name}
+                      <span>{controlNote.text}</span>
+                      {controlNote.ownTracking && (
+                        <button className="btn btn--small" onClick={turnOffOwnTracking}>
+                          Apagar su seguimiento
                         </button>
-                      ))}
+                      )}
                     </div>
                   ) : (
-                    <p className="no-ptz">
-                      Todavía no hay posiciones guardadas. Mueve la cámara y pulsa «Guardar posición».
-                    </p>
+                    <ul className="key-legend" aria-label="Atajos de teclado">
+                      <li>
+                        <kbd>←</kbd>
+                        <kbd>↑</kbd>
+                        <kbd>→</kbd>
+                        <kbd>↓</kbd> Mover
+                      </li>
+                      <li>
+                        <kbd>+</kbd>
+                        <kbd>−</kbd> Zoom
+                      </li>
+                      <li>
+                        <kbd>1</kbd>…<kbd>9</kbd> Ir a una posición
+                      </li>
+                      <li>
+                        <kbd>H</kbd> {safe ? "Plano seguro" : "Inicio"}
+                      </li>
+                      <li>
+                        <kbd>S</kbd> Modo Suave
+                      </li>
+                      <li>
+                        <kbd>Shift</kbd> Despacio
+                      </li>
+                    </ul>
                   )}
-                  {controlError && <p className="form-error">{controlError}</p>}
                 </div>
               </>
             ) : (
@@ -561,130 +778,216 @@ export function CameraDetailPage() {
           </div>
         </div>
 
-        <aside className="panel" aria-label="Seguimiento">
-          <div className="panel__head">
-            <h3>Seguir a una persona</h3>
-            <button
-              className="btn btn--ghost btn--icon btn--small"
-              title="Ayuda y atajos de teclado"
-              aria-label="Ayuda y atajos de teclado"
-              aria-expanded={showHelp}
-              onClick={() => setShowHelp((v) => !v)}
-            >
-              <Icon name="help" />
-            </button>
-          </div>
-
-          {showHelp && (
-            <div className="help">
-              <ul>
-                <li>Enciende el detector y toca a una persona en el video: la cámara la sigue sola.</li>
-                <li>
-                  Mientras su punto amarillo esté dentro del cuadro guía, la cámara no se mueve. Con el
-                  mouse sobre el video, arrastra la etiqueta del cuadro para moverlo y sus esquinas para
-                  cambiar el tamaño.
-                </li>
-                <li>Si alguien se cruza, espera unos segundos a que reaparezca.</li>
-                <li>Mover la cámara a mano (joystick, Inicio o una posición) deja de seguir; el zoom no.</li>
-              </ul>
-              <dl className="shortcuts">
-                {SHORTCUTS.map(([keys, what]) => (
-                  <div key={what} style={{ display: "contents" }}>
-                    <dt>
-                      {keys.map((k) => (
-                        <kbd key={k}>{k}</kbd>
-                      ))}
-                    </dt>
-                    <dd>{what}</dd>
-                  </div>
-                ))}
-              </dl>
-            </div>
-          )}
-
-          {!camera.ptz_enabled && (
-            <p className="notice">
-              Esta cámara no se puede mover desde la app: se ve a quién detecta, pero no lo sigue.
-            </p>
-          )}
-
-          {!trackerOn ? (
-            <>
-              {!showHelp && (
-                <p className="panel__lead">Enciende el detector y toca a una persona: la cámara la sigue sola.</p>
-              )}
-              <button className="btn btn--primary btn--big btn--block" onClick={toggleTracker}>
-                <Icon name="play" /> Detectar personas
-              </button>
-            </>
-          ) : following && follow ? (
-            <div className={`follow-box follow-box--${follow.state}`}>
-              <div className="follow-box__state">
-                <span className="dot" />
-                {follow.state === "following" ? "Siguiendo" : "Buscando…"}
-              </div>
-              <button className="btn btn--big btn--block" onClick={releaseFollow}>
-                Soltar <kbd>Esc</kbd>
-              </button>
-            </div>
-          ) : trackerReady && !problem ? (
-            <div className="status-line status-line--ok" role="status">
-              <span className="dot" /> Detector listo
-            </div>
-          ) : !problem ? (
-            <div className="status-line" role="status">
-              <span className="spinner" style={{ width: 14, height: 14, borderWidth: 2 }} />
-              Preparando el detector…
-            </div>
-          ) : null}
-
-          {!following && reasonText && <p className="notice">{reasonText}</p>}
-
-          {problem && (
-            <div className={`notice notice--${problem.level}`} role="alert">
-              {problem.text}
-              <details>
-                <summary>Ver detalle</summary>
-                <p>{trackerError}</p>
-              </details>
-            </div>
-          )}
-          {followError && <p className="notice notice--error">{followError}</p>}
-
-          {camera.ptz_enabled && trackerOn && (
-            <label className="field">
-              Si se pierde de vista
-              <select
-                value={fallback?.preset_number ?? ""}
-                onChange={(e) => changeLostPreset(e.target.value === "" ? null : Number(e.target.value))}
+        <div className="detail__side">
+          <aside className="panel" aria-label="Seguimiento">
+            <div className="panel__head">
+              <h3>Seguir a una persona</h3>
+              <button
+                className="btn btn--ghost btn--icon btn--small"
+                title="Ayuda y atajos de teclado"
+                aria-label="Ayuda y atajos de teclado"
+                aria-expanded={showHelp}
+                onClick={() => setShowHelp((v) => !v)}
               >
-                <option value="">Quedarse quieta</option>
-                {presets.map((p) => (
-                  <option key={p.id} value={p.preset_number}>
-                    Ir a «{p.name}»
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-
-          {trackerOn && (
-            <div className="panel__footer">
-              <button className="btn btn--ghost btn--small" onClick={toggleTracker}>
-                <Icon name="stop" size={14} /> Apagar detector
+                <Icon name="help" />
               </button>
-              {guideChanged && (
-                <button
-                  className="btn btn--ghost btn--small"
-                  onClick={() => commitGuide(DEFAULT_GUIDE)}
-                  title="Devolver el cuadro guía a su tamaño y lugar de fábrica"
+            </div>
+
+            {showHelp && (
+              <div className="help">
+                <ul>
+                  <li>Enciende el detector y toca a una persona en el video: la cámara la sigue sola.</li>
+                  <li>
+                    Mientras su punto amarillo esté dentro del cuadro guía, la cámara no se mueve. Con el
+                    mouse sobre el video, arrastra la etiqueta del cuadro para moverlo y sus esquinas para
+                    cambiar el tamaño.
+                  </li>
+                  <li>
+                    Si alguien se cruza, espera unos segundos a que reaparezca. Si no vuelve, va al plano
+                    seguro y la espera: al verla de nuevo, la reconoce por la ropa y la sigue sola.
+                  </li>
+                  <li>Mover la cámara a mano (joystick, Inicio o una posición) deja de seguir; el zoom no.</li>
+                  <li>
+                    El plano seguro es la posición a la que va la cámara con Inicio, con «Toma segura» y si
+                    pierde de vista a quien sigue.
+                  </li>
+                  <li>Con la cámara al aire, enciende «Suave»: todo se mueve despacio.</li>
+                </ul>
+                <dl className="shortcuts">
+                  {SHORTCUTS.map(([keys, what]) => (
+                    <div key={what} style={{ display: "contents" }}>
+                      <dt>
+                        {keys.map((k, i) => (
+                          <kbd key={`${k}${i}`}>{k}</kbd>
+                        ))}
+                      </dt>
+                      <dd>{what}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            )}
+
+            {!camera.ptz_enabled && (
+              <p className="notice">
+                Esta cámara no se puede mover desde la app: se ve a quién detecta, pero no lo sigue.
+              </p>
+            )}
+
+            {!trackerOn ? (
+              <>
+                {!showHelp && (
+                  <p className="panel__lead">Enciende el detector y toca a una persona: la cámara la sigue sola.</p>
+                )}
+                <button className="btn btn--primary btn--big btn--block" onClick={toggleTracker}>
+                  <Icon name="play" /> Detectar personas
+                </button>
+              </>
+            ) : following && follow ? (
+              <div className={`follow-box follow-box--${follow.state}`}>
+                <div className="follow-box__state">
+                  <span className="dot" />
+                  {follow.state === "following"
+                    ? "Siguiendo"
+                    : waiting
+                      ? "Esperando a que vuelva"
+                      : "Buscando…"}
+                </div>
+                {waiting && (
+                  <p className="follow-box__note">
+                    {safe ? `Se perdió de vista y la cámara fue a «${safe.name}». ` : "Se perdió de vista. "}
+                    Si vuelve a aparecer, la reconoce por la ropa y la sigue sola. Con alguien vestido
+                    parecido cerca, no la sigue: tócala.
+                  </p>
+                )}
+                <button className="btn btn--big btn--block" onClick={releaseFollow}>
+                  {waiting ? "Cancelar" : "Soltar"} <kbd>Esc</kbd>
+                </button>
+              </div>
+            ) : trackerReady && !problem ? (
+              <div className="status-line status-line--ok" role="status">
+                <span className="dot" /> Detector listo
+              </div>
+            ) : !problem ? (
+              <div className="status-line" role="status">
+                <span className="spinner" style={{ width: 14, height: 14, borderWidth: 2 }} />
+                Preparando el detector…
+              </div>
+            ) : null}
+
+            {!following && reasonText && <p className="notice">{reasonText}</p>}
+
+            {problem && (
+              <div className={`notice notice--${problem.level}`} role="alert">
+                {problem.text}
+                <details>
+                  <summary>Ver detalle</summary>
+                  <p>{trackerError}</p>
+                </details>
+              </div>
+            )}
+            {followError && <p className="notice notice--error">{followError}</p>}
+
+            {camera.ptz_enabled && presets.length > 0 && (
+              <label className="field">
+                Plano seguro
+                <select
+                  value={safe?.preset_number ?? ""}
+                  onChange={(e) => {
+                    changeSafePreset(e.target.value === "" ? null : Number(e.target.value));
+                    // Si no, las flechas cambiarían la lista en vez de mover la cámara.
+                    e.currentTarget.blur();
+                  }}
                 >
-                  Restablecer cuadro
+                  <option value="">Ninguno (se queda quieta)</option>
+                  {presets.map((p) => (
+                    <option key={p.id} value={p.preset_number}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                <span className="field__hint">
+                  Adónde va con Inicio, con «Toma segura» y si pierde de vista a quien sigue.
+                </span>
+              </label>
+            )}
+
+            {trackerOn && (
+              <div className="panel__footer">
+                <button className="btn btn--ghost btn--small" onClick={toggleTracker}>
+                  <Icon name="stop" size={14} /> Apagar detector
+                </button>
+                {guideChanged && (
+                  <button
+                    className="btn btn--ghost btn--small"
+                    onClick={() => commitGuide(DEFAULT_GUIDE)}
+                    title="Devolver el cuadro guía a su tamaño y lugar de fábrica"
+                  >
+                    Restablecer cuadro
+                  </button>
+                )}
+              </div>
+            )}
+          </aside>
+
+          {camera.ptz_enabled && (
+            <section className="panel presets-panel" aria-label="Posiciones guardadas">
+              <div className="panel__head">
+                <h3>Posiciones</h3>
+                <button
+                  className="btn btn--small"
+                  onClick={openSave}
+                  title="Guarda adónde apunta la cámara ahora, con su zoom y una captura"
+                >
+                  <Icon name="plus" size={14} /> Guardar posición
+                </button>
+              </div>
+              {presets.length > 0 ? (
+                <div className="preset-grid">
+                  {presets.map((p) => {
+                    const key = p.preset_number <= 9 ? p.preset_number : null;
+                    const isSafe = safe?.id === p.id;
+                    return (
+                      <button
+                        key={p.id}
+                        className={isSafe ? "preset-card preset-card--safe" : "preset-card"}
+                        onClick={(e) => recall(p, e.shiftKey)}
+                        title={[
+                          `Ir a «${p.name}»`,
+                          key ? `(tecla ${key}; con Shift, despacio)` : "(con Shift, despacio)",
+                          isSafe ? "· Es el plano seguro" : "",
+                          p.thumbnail ? "" : "· Sin foto: ve a la posición y guárdala encima para tomarla",
+                        ]
+                          .filter(Boolean)
+                          .join(" ")}
+                      >
+                        <span className="preset-card__shot">
+                          {p.thumbnail ? (
+                            <img src={p.thumbnail} alt="" draggable={false} />
+                          ) : (
+                            <span className="preset-card__none">Sin foto</span>
+                          )}
+                          {key && <kbd className="preset-card__key">{key}</kbd>}
+                          {isSafe && (
+                            <span className="preset-card__safe" aria-label="(plano seguro)">
+                              <Icon name="shield" size={13} />
+                            </span>
+                          )}
+                        </span>
+                        <span className="preset-card__name">{p.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <button className="preset-empty" onClick={openSave}>
+                  <Icon name="snap" size={22} />
+                  Mueve la cámara a un buen plano y guárdalo: queda con su captura para encontrarlo después.
                 </button>
               )}
-            </div>
+            </section>
           )}
-        </aside>
+        </div>
       </div>
 
       {saveDialog && (
@@ -711,7 +1014,27 @@ export function CameraDetailPage() {
             </>
           }
         >
-          <p className="hint">Guarda adónde apunta la cámara ahora, con su zoom.</p>
+          <div className="save-shot">
+            {saveDialog.shot ? (
+              <img src={saveDialog.shot} alt="Captura de la posición que se va a guardar" />
+            ) : (
+              <span className="save-shot__none">
+                No llega el video: la posición se guarda sin captura.
+              </span>
+            )}
+            <button
+              className="btn btn--small save-shot__retake"
+              onClick={retakeShot}
+              title="Toma la captura otra vez, por si la cámara todavía se movía"
+            >
+              <Icon name="snap" size={14} /> Volver a tomar
+            </button>
+          </div>
+          <p className="hint">
+            {replacing
+              ? `Reemplaza la posición y la captura de «${replacing.name}» por lo que ve la cámara ahora.`
+              : "Guarda adónde apunta la cámara ahora, con su zoom y esta captura."}
+          </p>
           <label className="field">
             Nombre
             <input
@@ -729,10 +1052,12 @@ export function CameraDetailPage() {
                 onChange={(e) => {
                   const v = e.target.value === "new" ? "new" : Number(e.target.value);
                   const p = v === "new" ? null : presets.find((x) => x.preset_number === v);
-                  setSaveDialog({ target: v, name: p ? p.name : saveDialog.name });
+                  setSaveDialog({ ...saveDialog, target: v, name: p ? p.name : saveDialog.name });
                 }}
               >
-                <option value="new">Una posición nueva</option>
+                <option value="new">
+                  Una posición nueva{nextNumber <= 9 ? ` (tecla ${nextNumber})` : ""}
+                </option>
                 {presets.map((p) => (
                   <option key={p.id} value={p.preset_number}>
                     Reemplazar «{p.name}»

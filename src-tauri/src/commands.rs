@@ -3,14 +3,21 @@
 //! `await invoke('list_cameras')`
 
 use crate::autotrack::{AutoTracker, FollowState, Guide};
-use crate::db::{Camera, CameraPreset, DetectionEvent};
+use crate::db::{Backup, Camera, CameraPreset, DetectionEvent, ImportSummary};
 use crate::discovery::{self, DiscoveredCamera};
+use crate::go2rtc::Go2rtcManager;
 use crate::tracker::TrackerManager;
-use crate::visca::{pan_tilt, pan_tilt_home, pan_tilt_stop, recall_preset, set_preset, zoom_stop, zoom_tele, zoom_wide, PtzDirection};
-use crate::visca_client;
+use crate::visca::{
+    own_tracking_off, pan_tilt, pan_tilt_home, pan_tilt_stop, preset_speed, recall_preset, set_preset,
+    zoom_inquiry, zoom_stop, zoom_tele, zoom_tele_speed, zoom_wide, zoom_wide_speed, PtzDirection,
+    PRESET_SPEED_GENTLE, PRESET_SPEED_NORMAL, ZOOM_SPEED_GENTLE,
+};
+use crate::visca_client::{self, Reply};
 use crate::AppState;
-use serde::Deserialize;
-use tauri::State;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_dialog::DialogExt;
 
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
@@ -22,6 +29,34 @@ fn find_camera(state: &AppState, id: &str) -> Result<Camera, String> {
         .get_camera(id)
         .map_err(err)?
         .ok_or_else(|| "Cámara no encontrada".to_string())
+}
+
+/// Cuánto esperar a que la cámara diga si aceptó una orden. En la LAN
+/// contesta en 30-80 ms.
+const REPLY_TIMEOUT: Duration = Duration::from_millis(700);
+
+/// Empieza así el error de una orden que la cámara rechazó por "no
+/// ejecutable": la interfaz ofrece apagar el seguimiento propio de la cámara.
+pub const CANNOT_OBEY: &str = "La cámara no puede obedecer ahora";
+
+/// Manda una orden suelta y traduce lo que contesta la cámara a palabras del
+/// operador.
+async fn send_checked(cam: &Camera, cmd: &[u8]) -> Result<(), String> {
+    match visca_client::command(&cam.ip_address, cam.visca_port, cmd, REPLY_TIMEOUT).await {
+        Ok(Reply::Accepted) => Ok(()),
+        Ok(Reply::Rejected(0x41)) => Err(format!(
+            "{}. Si tiene encendido su propio seguimiento automático, apágalo.",
+            CANNOT_OBEY
+        )),
+        Ok(Reply::Rejected(code)) => {
+            log::warn!("{} rechazó una orden (error {:02x})", cam.slug, code);
+            Err("La cámara no aceptó la orden.".into())
+        }
+        Err(e) => {
+            log::warn!("{}: {:#}", cam.slug, e);
+            Err("La cámara no contesta. Revisa que esté encendida y conectada a la red.".into())
+        }
+    }
 }
 
 /// Un movimiento manual (joystick, home, preset) le quita la cámara al
@@ -100,26 +135,30 @@ pub async fn ptz_stop(camera_id: String, state: State<'_, AppState>) -> Result<(
         .map_err(err)
 }
 
+/// `gentle`: despacio, para la cámara al aire (modo Suave, Shift).
 #[tauri::command]
-pub async fn ptz_zoom_in(camera_id: String, state: State<'_, AppState>) -> Result<(), String> {
-    let cam = state
-        .db
-        .get_camera(&camera_id)
-        .map_err(err)?
-        .ok_or_else(|| "Cámara no encontrada".to_string())?;
-    visca_client::send(&cam.ip_address, cam.visca_port, &zoom_tele())
+pub async fn ptz_zoom_in(
+    camera_id: String,
+    gentle: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let cam = find_camera(&state, &camera_id)?;
+    let cmd = if gentle.unwrap_or(false) { zoom_tele_speed(ZOOM_SPEED_GENTLE) } else { zoom_tele() };
+    visca_client::send(&cam.ip_address, cam.visca_port, &cmd)
         .await
         .map_err(err)
 }
 
+/// `gentle`: despacio, para la cámara al aire (modo Suave, Shift).
 #[tauri::command]
-pub async fn ptz_zoom_out(camera_id: String, state: State<'_, AppState>) -> Result<(), String> {
-    let cam = state
-        .db
-        .get_camera(&camera_id)
-        .map_err(err)?
-        .ok_or_else(|| "Cámara no encontrada".to_string())?;
-    visca_client::send(&cam.ip_address, cam.visca_port, &zoom_wide())
+pub async fn ptz_zoom_out(
+    camera_id: String,
+    gentle: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let cam = find_camera(&state, &camera_id)?;
+    let cmd = if gentle.unwrap_or(false) { zoom_wide_speed(ZOOM_SPEED_GENTLE) } else { zoom_wide() };
+    visca_client::send(&cam.ip_address, cam.visca_port, &cmd)
         .await
         .map_err(err)
 }
@@ -144,9 +183,7 @@ pub async fn ptz_home(
 ) -> Result<(), String> {
     let cam = find_camera(&state, &camera_id)?;
     take_manual_control(&auto, &cam, "Control manual").await;
-    visca_client::send(&cam.ip_address, cam.visca_port, &pan_tilt_home())
-        .await
-        .map_err(err)
+    send_checked(&cam, &pan_tilt_home()).await
 }
 
 // ---------- Presets ----------
@@ -162,7 +199,12 @@ pub struct SavePresetArgs {
     pub preset_number: u8,
     pub name: String,
     pub description: Option<String>,
+    /// Foto del plano, de la interfaz (JPEG en data URL).
+    pub thumbnail: Option<String>,
 }
+
+/// Una foto de más de esto no es una miniatura: no se guarda.
+const MAX_THUMBNAIL_BYTES: usize = 64 * 1024;
 
 #[tauri::command]
 pub async fn save_preset(
@@ -175,14 +217,9 @@ pub async fn save_preset(
         .map_err(err)?
         .ok_or_else(|| "Cámara no encontrada".to_string())?;
 
-    // 1. Guardar en la cámara física
-    visca_client::send(
-        &cam.ip_address,
-        cam.visca_port,
-        &set_preset(args.preset_number),
-    )
-    .await
-    .map_err(err)?;
+    // 1. Guardar en la cámara física. Si no lo aceptó, no se anota: el botón
+    //    llevaría a otro lado.
+    send_checked(&cam, &set_preset(args.preset_number)).await?;
 
     // 2. Persistir metadata local
     state
@@ -194,6 +231,9 @@ pub async fn save_preset(
             name: args.name,
             description: args.description,
             created_at: chrono::Utc::now(),
+            thumbnail: args
+                .thumbnail
+                .filter(|t| t.starts_with("data:image/") && t.len() <= MAX_THUMBNAIL_BYTES),
         })
         .map_err(err)
 }
@@ -202,14 +242,38 @@ pub async fn save_preset(
 pub async fn recall_preset_cmd(
     camera_id: String,
     preset: u8,
+    gentle: Option<bool>,
     state: State<'_, AppState>,
     auto: State<'_, AutoTracker>,
 ) -> Result<(), String> {
     let cam = find_camera(&state, &camera_id)?;
     take_manual_control(&auto, &cam, "Se llamó un preset").await;
-    visca_client::send(&cam.ip_address, cam.visca_port, &recall_preset(preset))
-        .await
-        .map_err(err)
+    // La velocidad es un ajuste de la cámara: va antes de cada posición, la
+    // rápida también, o la lenta quedaría puesta.
+    let speed = if gentle.unwrap_or(false) { PRESET_SPEED_GENTLE } else { PRESET_SPEED_NORMAL };
+    if let Err(e) = visca_client::send(&cam.ip_address, cam.visca_port, &preset_speed(speed)).await {
+        log::warn!("{}: no se pudo fijar la velocidad: {:#}", cam.slug, e);
+    }
+    send_checked(&cam, &recall_preset(preset)).await
+}
+
+/// Cómo está una cámara: `ok` si contesta, `no_reply` si no, `no_ptz` si no
+/// es de las que se mueven (no habla VISCA).
+#[tauri::command]
+pub async fn camera_status(camera_id: String, state: State<'_, AppState>) -> Result<String, String> {
+    let cam = find_camera(&state, &camera_id)?;
+    if !cam.ptz_enabled {
+        return Ok("no_ptz".into());
+    }
+    let r = visca_client::inquire(&cam.ip_address, cam.visca_port, &zoom_inquiry(), Duration::from_millis(900)).await;
+    Ok(if r.is_ok() { "ok" } else { "no_reply" }.into())
+}
+
+/// Apaga el seguimiento automático propio de la cámara (ver `own_tracking_off`).
+#[tauri::command]
+pub async fn camera_own_tracking_off(camera_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let cam = find_camera(&state, &camera_id)?;
+    send_checked(&cam, &own_tracking_off()).await
 }
 
 #[tauri::command]
@@ -318,6 +382,21 @@ pub async fn get_follow_state(
 
 // ---------- Streams ----------
 
+/// Cierra y vuelve a lanzar go2rtc, para cuando se traba el video. Los
+/// reproductores se reconectan al oír `streams-restarted`.
+#[tauri::command]
+pub async fn restart_video(
+    app: AppHandle,
+    go2rtc: State<'_, Go2rtcManager>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let cams = state.db.list_cameras().map_err(err)?;
+    log::info!("Reiniciando el video a pedido del operador");
+    go2rtc.restart(&cams).await.map_err(err)?;
+    let _ = app.emit("streams-restarted", ());
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn reload_streams(
     go2rtc: State<'_, crate::go2rtc::Go2rtcManager>,
@@ -347,6 +426,80 @@ pub fn list_events(
         .db
         .list_events(camera_slug.as_deref(), label.as_deref(), limit.unwrap_or(100))
         .map_err(err)
+}
+
+/// Borra todo el historial. Devuelve cuántas filas había.
+#[tauri::command]
+pub fn clear_events(state: State<AppState>) -> Result<usize, String> {
+    state.db.clear_events().map_err(err)
+}
+
+// ---------- Copia de seguridad ----------
+
+/// Guarda cámaras, posiciones y `settings` (los de la interfaz) en un archivo
+/// que elige el operador. Devuelve dónde quedó, o nada si canceló.
+#[tauri::command]
+pub async fn export_backup(
+    with_passwords: bool,
+    settings: serde_json::Value,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let backup = state.db.export_backup(with_passwords, settings).map_err(err)?;
+    let name = format!("El Calvario Studio {}.json", chrono::Local::now().format("%Y-%m-%d"));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Guardar copia de seguridad")
+        .set_file_name(name)
+        .add_filter("Copia de El Calvario Studio", &["json"])
+        .save_file(move |p| {
+            let _ = tx.send(p);
+        });
+    let Some(path) = rx.await.map_err(err)? else { return Ok(None) };
+    let path = path.into_path().map_err(err)?;
+    let json = serde_json::to_string_pretty(&backup).map_err(err)?;
+    std::fs::write(&path, json).map_err(|e| format!("No se pudo guardar: {}", e))?;
+    log::info!("Copia de seguridad guardada en {:?}", path);
+    Ok(Some(path.display().to_string()))
+}
+
+#[derive(Serialize)]
+pub struct ImportResult {
+    pub summary: ImportSummary,
+    pub settings: serde_json::Value,
+}
+
+/// Carga una copia que elige el operador. Nada si canceló.
+#[tauri::command]
+pub async fn import_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    go2rtc: State<'_, Go2rtcManager>,
+) -> Result<Option<ImportResult>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Cargar copia de seguridad")
+        .add_filter("Copia de El Calvario Studio", &["json"])
+        .pick_file(move |p| {
+            let _ = tx.send(p);
+        });
+    let Some(path) = rx.await.map_err(err)? else { return Ok(None) };
+    let path = path.into_path().map_err(err)?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("No se pudo leer el archivo: {}", e))?;
+    let backup: Backup = serde_json::from_str(&text)
+        .map_err(|_| "Este archivo no es una copia de El Calvario Studio.".to_string())?;
+    let summary = state.db.import_backup(&backup).map_err(err)?;
+    log::info!(
+        "Copia cargada: {} cámaras nuevas, {} actualizadas, {} posiciones",
+        summary.cameras_added, summary.cameras_updated, summary.presets
+    );
+    let cams = state.db.list_cameras().map_err(err)?;
+    if let Err(e) = go2rtc.reload(&cams).await {
+        log::warn!("No se pudo recargar el video tras la copia: {:#}", e);
+    }
+    Ok(Some(ImportResult { summary, settings: backup.settings }))
 }
 
 // ---------- Discovery ----------

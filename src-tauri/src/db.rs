@@ -1,7 +1,9 @@
-//! Persistencia local con SQLite. La DB vive en el app data dir del SO:
-//! Windows: %APPDATA%\paz-cams\paz-cams.db
-//! Mac: ~/Library/Application Support/paz-cams/paz-cams.db
-//! Linux: ~/.local/share/paz-cams/paz-cams.db
+//! Persistencia local con SQLite. La DB vive en el app data dir del SO, que
+//! sale del identificador `hn.pazopticas.cams` (no del nombre de la app: por
+//! eso no se cambió al renombrarla):
+//! Windows: %APPDATA%\hn.pazopticas.cams\paz-cams.db
+//! Mac: ~/Library/Application Support/hn.pazopticas.cams/paz-cams.db
+//! Linux: ~/.local/share/hn.pazopticas.cams/paz-cams.db
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -38,6 +40,37 @@ pub struct CameraPreset {
     pub name: String,
     pub description: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// Foto chica (JPEG en data URL, ~6 KB) de cómo se veía al guardarla.
+    #[serde(default)]
+    pub thumbnail: Option<String>,
+}
+
+/// Copia de seguridad: lo necesario para pasar la app a otra computadora.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Backup {
+    /// "El Calvario Studio": para reconocer el archivo.
+    pub app: String,
+    pub version: u32,
+    pub exported_at: DateTime<Utc>,
+    pub cameras: Vec<Camera>,
+    pub presets: Vec<CameraPreset>,
+    /// Ajustes que guarda la interfaz (plano seguro, cuadro guía, modo
+    /// suave), tal cual: la base no los interpreta.
+    #[serde(default)]
+    pub settings: serde_json::Value,
+}
+
+pub const BACKUP_APP: &str = "El Calvario Studio";
+
+/// Qué pasó al cargar una copia.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ImportSummary {
+    pub cameras_added: usize,
+    pub cameras_updated: usize,
+    pub presets: usize,
+    /// Identificador de la cámara en la copia → el que tiene aquí (cambia
+    /// cuando ya existía una con el mismo nombre interno).
+    pub camera_ids: std::collections::HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +157,13 @@ impl Db {
                 ON detection_events(camera_slug, start_time DESC);
             "#,
         )?;
+        // Columnas que llegaron después: una base vieja no las tiene.
+        let has_thumbnail: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('camera_presets') WHERE name = 'thumbnail'")?
+            .exists([])?;
+        if !has_thumbnail {
+            conn.execute("ALTER TABLE camera_presets ADD COLUMN thumbnail TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -205,7 +245,7 @@ impl Db {
     pub fn list_presets(&self, camera_id: &str) -> Result<Vec<CameraPreset>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, camera_id, preset_number, name, description, created_at
+            "SELECT id, camera_id, preset_number, name, description, created_at, thumbnail
              FROM camera_presets WHERE camera_id = ?1 ORDER BY preset_number",
         )?;
         let rows = stmt
@@ -222,11 +262,12 @@ impl Db {
         let conn = self.conn.lock();
         conn.execute(
             "INSERT OR REPLACE INTO camera_presets
-             (id, camera_id, preset_number, name, description, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (id, camera_id, preset_number, name, description, created_at, thumbnail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 preset.id, preset.camera_id, preset.preset_number,
                 preset.name, preset.description, preset.created_at.to_rfc3339(),
+                preset.thumbnail,
             ],
         )?;
         Ok(preset)
@@ -260,6 +301,152 @@ impl Db {
             ],
         )?;
         Ok(ev)
+    }
+
+    /// Anota que el detector vio algo. Si es lo mismo, en la misma cámara, y
+    /// lo vio hace menos de `gap`, alarga esa visita en vez de sumar una fila:
+    /// el detector avisa cada 5 s mientras ve a alguien y en un culto eran
+    /// ~1,400 filas por cámara.
+    pub fn record_detection(&self, ev: DetectionEvent, gap: chrono::Duration) -> Result<()> {
+        {
+            let conn = self.conn.lock();
+            let last: Option<(String, String, Option<String>, f32)> = conn
+                .query_row(
+                    "SELECT id, start_time, end_time, top_score FROM detection_events
+                     WHERE camera_slug = ?1 AND label = ?2
+                     ORDER BY start_time DESC LIMIT 1",
+                    params![ev.camera_slug, ev.label],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .ok();
+            if let Some((id, start, end, score)) = last {
+                let seen = end.as_deref().unwrap_or(&start);
+                if let Ok(seen) = DateTime::parse_from_rfc3339(seen) {
+                    let since = ev.start_time - seen.with_timezone(&Utc);
+                    if since >= chrono::Duration::zero() && since <= gap {
+                        conn.execute(
+                            "UPDATE detection_events SET end_time = ?2, top_score = ?3 WHERE id = ?1",
+                            params![id, ev.start_time.to_rfc3339(), score.max(ev.top_score)],
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        self.create_event(ev).map(|_| ())
+    }
+
+    /// Borra lo anterior a `before`. Devuelve cuántas filas borró.
+    pub fn delete_events_before(&self, before: DateTime<Utc>) -> Result<usize> {
+        let conn = self.conn.lock();
+        // Las fechas son RFC 3339 en UTC: se comparan como texto.
+        Ok(conn.execute(
+            "DELETE FROM detection_events WHERE COALESCE(end_time, start_time) < ?1",
+            [before.to_rfc3339()],
+        )?)
+    }
+
+    pub fn clear_events(&self) -> Result<usize> {
+        let conn = self.conn.lock();
+        Ok(conn.execute("DELETE FROM detection_events", [])?)
+    }
+
+    // ---------- Copia de seguridad ----------
+
+    /// Las cámaras activas y sus posiciones. Las contraseñas solo si se piden.
+    pub fn export_backup(&self, with_passwords: bool, settings: serde_json::Value) -> Result<Backup> {
+        let mut cameras = self.list_cameras()?;
+        if !with_passwords {
+            for c in &mut cameras {
+                c.rtsp_password = None;
+            }
+        }
+        let mut presets = Vec::new();
+        for c in &cameras {
+            presets.extend(self.list_presets(&c.id)?);
+        }
+        Ok(Backup {
+            app: BACKUP_APP.to_string(),
+            version: 1,
+            exported_at: Utc::now(),
+            cameras,
+            presets,
+            settings,
+        })
+    }
+
+    /// Carga una copia sin borrar nada: cada cámara se junta con la que tenga
+    /// el mismo identificador o el mismo nombre interno (slug), si existe, y
+    /// si no se agrega. Una contraseña que no viene en la copia no borra la
+    /// que ya había.
+    pub fn import_backup(&self, backup: &Backup) -> Result<ImportSummary> {
+        if backup.app != BACKUP_APP {
+            anyhow::bail!("Este archivo no es una copia de {}", BACKUP_APP);
+        }
+        let mut summary = ImportSummary::default();
+        let existing: Vec<Camera> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare(
+                "SELECT id, slug, name, location, ip_address, rtsp_port, visca_port,
+                        rtsp_path, rtsp_user, rtsp_password, ptz_enabled, tracking_enabled,
+                        active, created_at
+                 FROM cameras",
+            )?;
+            let rows = stmt.query_map([], row_to_camera)?.collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for cam in &backup.cameras {
+            let found = existing
+                .iter()
+                .find(|e| e.id == cam.id)
+                .or_else(|| existing.iter().find(|e| e.slug == cam.slug));
+            match found {
+                Some(old) => {
+                    let mut merged = cam.clone();
+                    merged.id = old.id.clone();
+                    merged.slug = old.slug.clone();
+                    merged.active = true;
+                    if merged.rtsp_password.is_none() {
+                        merged.rtsp_password = old.rtsp_password.clone();
+                    }
+                    self.update_camera(&merged)?;
+                    summary.camera_ids.insert(cam.id.clone(), old.id.clone());
+                    summary.cameras_updated += 1;
+                }
+                None => {
+                    let mut new = cam.clone();
+                    new.active = true;
+                    let created = self.create_camera(new)?;
+                    summary.camera_ids.insert(cam.id.clone(), created.id);
+                    summary.cameras_added += 1;
+                }
+            }
+        }
+        for p in &backup.presets {
+            let Some(camera_id) = summary.camera_ids.get(&p.camera_id) else { continue };
+            let mut preset = p.clone();
+            preset.camera_id = camera_id.clone();
+            preset.id = String::new();
+            {
+                // Reemplaza la del mismo número; el id de la copia puede
+                // chocar con otra fila.
+                let conn = self.conn.lock();
+                conn.execute(
+                    "DELETE FROM camera_presets WHERE camera_id = ?1 AND preset_number = ?2",
+                    params![preset.camera_id, preset.preset_number],
+                )?;
+            }
+            let created_at = preset.created_at;
+            let saved = self.create_preset(preset)?;
+            // create_preset pone la fecha de hoy: se conserva la original.
+            let conn = self.conn.lock();
+            conn.execute(
+                "UPDATE camera_presets SET created_at = ?2 WHERE id = ?1",
+                params![saved.id, created_at.to_rfc3339()],
+            )?;
+            summary.presets += 1;
+        }
+        Ok(summary)
     }
 
     pub fn list_events(
@@ -337,6 +524,7 @@ fn row_to_preset(row: &rusqlite::Row) -> rusqlite::Result<CameraPreset> {
         created_at: DateTime::parse_from_rfc3339(&created_at)
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now()),
+        thumbnail: row.get(6)?,
     })
 }
 
@@ -468,6 +656,7 @@ mod tests {
             name: nombre.to_string(),
             description: None,
             created_at: Utc::now(),
+            thumbnail: (n == 5).then(|| "data:image/jpeg;base64,AAAA".to_string()),
         };
         db.create_preset(nuevo(5, "Púlpito")).unwrap();
         let p1 = db.create_preset(nuevo(1, "General")).unwrap();
@@ -475,6 +664,8 @@ mod tests {
         let lista = db.list_presets(&cam.id).unwrap();
         let numeros: Vec<u8> = lista.iter().map(|p| p.preset_number).collect();
         assert_eq!(numeros, vec![1, 5]);
+        assert_eq!(lista[1].thumbnail.as_deref(), Some("data:image/jpeg;base64,AAAA"));
+        assert_eq!(lista[0].thumbnail, None);
 
         // INSERT OR REPLACE: mismo número de preset en la misma cámara reemplaza.
         db.create_preset(nuevo(1, "Plano general")).unwrap();
@@ -516,6 +707,104 @@ mod tests {
         assert_eq!(db.list_events(None, None, 2).unwrap().len(), 2);
         assert_eq!(db.list_events(Some("altar"), None, 1).unwrap().len(), 1);
         assert_eq!(db.list_events(Some("altar"), Some("person"), 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn una_visita_seguida_es_una_sola_fila() {
+        let db = db_en_memoria();
+        let t0 = Utc::now() - Duration::minutes(30);
+        let gap = Duration::seconds(60);
+        for s in [0, 5, 10, 50] {
+            db.record_detection(evento("altar", "person", t0 + Duration::seconds(s)), gap).unwrap();
+        }
+        // Otra cámara y otra cosa no se juntan con esa.
+        db.record_detection(evento("coro", "person", t0 + Duration::seconds(12)), gap).unwrap();
+        // Dos minutos sin verlo: visita nueva.
+        db.record_detection(evento("altar", "person", t0 + Duration::seconds(200)), gap).unwrap();
+
+        let altar = db.list_events(Some("altar"), None, 100).unwrap();
+        assert_eq!(altar.len(), 2);
+        assert_eq!(altar[1].start_time.timestamp(), t0.timestamp());
+        assert_eq!(altar[1].end_time.map(|t| t.timestamp()), Some((t0 + Duration::seconds(50)).timestamp()));
+        assert_eq!(db.list_events(Some("coro"), None, 100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn el_historial_se_borra_por_fecha_y_entero() {
+        let db = db_en_memoria();
+        let ahora = Utc::now();
+        db.create_event(evento("altar", "person", ahora - Duration::days(40))).unwrap();
+        let mut largo = evento("altar", "person", ahora - Duration::days(31));
+        largo.end_time = Some(ahora - Duration::days(29)); // terminó dentro del plazo
+        db.create_event(largo).unwrap();
+        db.create_event(evento("coro", "person", ahora - Duration::days(1))).unwrap();
+
+        assert_eq!(db.delete_events_before(ahora - Duration::days(30)).unwrap(), 1);
+        assert_eq!(db.list_events(None, None, 100).unwrap().len(), 2);
+        assert_eq!(db.clear_events().unwrap(), 2);
+        assert!(db.list_events(None, None, 100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn la_copia_de_seguridad_pasa_a_otra_base() {
+        let origen = db_en_memoria();
+        let mut altar = camara("altar", "Altar");
+        altar.rtsp_password = Some("secreta".to_string());
+        let altar = origen.create_camera(altar).unwrap();
+        let coro = origen.create_camera(camara("coro", "Coro")).unwrap();
+        for (n, nombre) in [(1, "General"), (2, "Púlpito")] {
+            origen
+                .create_preset(CameraPreset {
+                    id: String::new(),
+                    camera_id: altar.id.clone(),
+                    preset_number: n,
+                    name: nombre.to_string(),
+                    description: None,
+                    created_at: Utc::now(),
+                    thumbnail: None,
+                })
+                .unwrap();
+        }
+        let ajustes = serde_json::json!({ "x": 1 });
+        let sin_claves = origen.export_backup(false, ajustes.clone()).unwrap();
+        assert!(sin_claves.cameras.iter().all(|c| c.rtsp_password.is_none()));
+        assert_eq!(sin_claves.presets.len(), 2);
+        let con_claves = origen.export_backup(true, ajustes).unwrap();
+        // Ida y vuelta por JSON, como en el archivo.
+        let texto = serde_json::to_string(&con_claves).unwrap();
+        let mut copia: Backup = serde_json::from_str(&texto).unwrap();
+        // create_preset pone la fecha de hoy; en la copia son de hace días.
+        for p in &mut copia.presets {
+            p.created_at = Utc::now() - Duration::days(3);
+        }
+
+        // En la otra PC ya había un "coro" (otro id) con su clave.
+        let destino = db_en_memoria();
+        let mut coro_aqui = camara("coro", "Coro viejo");
+        coro_aqui.rtsp_password = Some("de-aqui".to_string());
+        let coro_aqui = destino.create_camera(coro_aqui).unwrap();
+        let r = destino.import_backup(&copia).unwrap();
+        assert_eq!((r.cameras_added, r.cameras_updated, r.presets), (1, 1, 2));
+        assert_eq!(r.camera_ids[&altar.id], altar.id, "una cámara nueva conserva su id");
+        assert_eq!(r.camera_ids[&coro.id], coro_aqui.id, "se junta por slug");
+
+        let coro_ahora = destino.get_camera(&coro_aqui.id).unwrap().unwrap();
+        assert_eq!(coro_ahora.name, "Coro");
+        assert_eq!(coro_ahora.rtsp_password.as_deref(), Some("de-aqui"), "la copia no traía clave");
+        let altar_ahora = destino.get_camera(&altar.id).unwrap().unwrap();
+        assert_eq!(altar_ahora.rtsp_password.as_deref(), Some("secreta"));
+        let pos = destino.list_presets(&altar.id).unwrap();
+        assert_eq!(pos.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["General", "Púlpito"]);
+        assert!(pos[0].created_at < Utc::now() - Duration::days(2), "conserva la fecha");
+
+        // Cargarla dos veces no duplica nada.
+        destino.import_backup(&copia).unwrap();
+        assert_eq!(destino.list_cameras().unwrap().len(), 2);
+        assert_eq!(destino.list_presets(&altar.id).unwrap().len(), 2);
+
+        let mut ajena = copia.clone();
+        ajena.app = "Otra app".to_string();
+        assert!(destino.import_backup(&ajena).is_err());
     }
 
     #[test]

@@ -37,6 +37,10 @@ pub struct TrackObject {
     pub look: Option<Vec<f32>>,
 }
 
+/// Ver a alguien otra vez antes de esto sigue siendo la misma visita en el
+/// historial (el detector avisa cada 5 s mientras lo ve).
+const VISIT_GAP_SECS: i64 = 60;
+
 /// Mensaje emitido por el detector (una línea JSON por mensaje).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -225,7 +229,7 @@ impl TrackerManager {
                                     camera_slug, label, score, x, y, w, h,
                                 } = &msg
                                 {
-                                    let _ = db.create_event(DetectionEvent {
+                                    let _ = db.record_detection(DetectionEvent {
                                         id: String::new(),
                                         camera_slug: camera_slug.clone(),
                                         label: label.clone(),
@@ -238,7 +242,7 @@ impl TrackerManager {
                                         bbox_h: *h,
                                         snapshot_path: None,
                                         clip_path: None,
-                                    });
+                                    }, chrono::Duration::seconds(VISIT_GAP_SECS));
                                 }
                                 publish(msg);
                             }

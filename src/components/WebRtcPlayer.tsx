@@ -1,10 +1,21 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { MutableRefObject } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { api } from "../lib/api";
+
+export type VideoStatus = "connecting" | "live" | "error";
 
 interface Props {
   slug: string;
   muted?: boolean;
   className?: string;
+  /** Para sacar una foto del cuadro (las miniaturas de las posiciones). */
+  videoRef?: MutableRefObject<HTMLVideoElement | null>;
+  /** Avisa cuando llega o se corta el video. */
+  onStatus?: (status: VideoStatus) => void;
+  /** Ofrece «Reiniciar video» cuando no llega. No dentro de un enlace (la
+   *  grilla de En vivo lo ofrece arriba). */
+  canRestart?: boolean;
 }
 
 /** Si en este tiempo no llega el video, se corta y se vuelve a intentar: la
@@ -25,11 +36,65 @@ const CONNECT_TIMEOUT_MS = 12000;
  * Sin sonido por omisión: el sonido de la cámara en la cabina no sirve y
  * puede acoplarse con los micrófonos.
  */
-export function WebRtcPlayer({ slug, muted = true, className }: Props) {
-  const videoRef = useRef<HTMLVideoElement>(null);
+export function WebRtcPlayer({ slug, muted = true, className, videoRef: outerRef, onStatus, canRestart }: Props) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const setVideo = useCallback(
+    (el: HTMLVideoElement | null) => {
+      videoRef.current = el;
+      if (outerRef) outerRef.current = el;
+    },
+    [outerRef],
+  );
   const pcRef = useRef<RTCPeerConnection | null>(null);
-  const [status, setStatus] = useState<"connecting" | "live" | "error">("connecting");
-  const [retryCount, setRetryCount] = useState(0);
+  const [status, setStatus] = useState<VideoStatus>("connecting");
+  // Cada intento de conexión. `backoff` cuenta los fallos seguidos y vuelve
+  // a cero cuando llega el video: si no, tras unos cortes en un culto largo
+  // cada reintento esperaría 30 s.
+  const [attempt, setAttempt] = useState(0);
+  const backoff = useRef(0);
+  const [restarting, setRestarting] = useState(false);
+
+  const onStatusRef = useRef(onStatus);
+  onStatusRef.current = onStatus;
+  useEffect(() => {
+    onStatusRef.current?.(status);
+  }, [status]);
+
+  // Tras «Reiniciar video» (aquí o en otra página) se reconecta enseguida,
+  // dándole un segundo al servidor de video para levantar.
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    let t: ReturnType<typeof setTimeout> | undefined;
+    listen("streams-restarted", () => {
+      if (t) clearTimeout(t);
+      t = setTimeout(() => {
+        backoff.current = 0;
+        setAttempt((a) => a + 1);
+      }, 1000);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(console.error);
+    return () => {
+      cancelled = true;
+      if (t) clearTimeout(t);
+      unlisten?.();
+    };
+  }, []);
+
+  const restart = async () => {
+    setRestarting(true);
+    try {
+      await api.restartVideo();
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setRestarting(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -54,14 +119,15 @@ export function WebRtcPlayer({ slug, muted = true, className }: Props) {
       failed = true;
       if (connectTimeout) clearTimeout(connectTimeout);
       setStatus("error");
-      const delay = Math.min(2000 * Math.pow(1.5, retryCount), 30000);
-      retryTimeout = setTimeout(() => setRetryCount((c) => c + 1), delay);
+      const delay = Math.min(2000 * Math.pow(1.5, backoff.current), 30000);
+      backoff.current++;
+      retryTimeout = setTimeout(() => setAttempt((a) => a + 1), delay);
     };
 
     const connect = async () => {
       try {
         // En los reintentos el aviso de "no llega" se queda hasta que llegue.
-        if (retryCount === 0) setStatus("connecting");
+        if (backoff.current === 0) setStatus("connecting");
         connectTimeout = setTimeout(fail, CONNECT_TIMEOUT_MS);
 
         const pc = new RTCPeerConnection({
@@ -87,7 +153,10 @@ export function WebRtcPlayer({ slug, muted = true, className }: Props) {
           const state = pc.iceConnectionState;
           if (state === "connected" || state === "completed") {
             if (connectTimeout) clearTimeout(connectTimeout);
-            if (!cancelled && !failed) setStatus("live");
+            if (!cancelled && !failed) {
+              backoff.current = 0;
+              setStatus("live");
+            }
           } else if (state === "failed" || state === "disconnected" || state === "closed") {
             fail();
           }
@@ -131,11 +200,11 @@ export function WebRtcPlayer({ slug, muted = true, className }: Props) {
       cancelled = true;
       cleanup();
     };
-  }, [slug, retryCount]);
+  }, [slug, attempt]);
 
   return (
     <div className={`webrtc-wrap ${className ?? ""}`}>
-      <video ref={videoRef} muted={muted} playsInline autoPlay />
+      <video ref={setVideo} muted={muted} playsInline autoPlay />
       {status === "connecting" && (
         <div className="webrtc-overlay">
           <div className="spinner" />
@@ -146,6 +215,11 @@ export function WebRtcPlayer({ slug, muted = true, className }: Props) {
         <div className="webrtc-overlay webrtc-overlay--error">
           <span>No llega el video de esta cámara</span>
           <small>Revisa que esté encendida y conectada. Se vuelve a intentar sola.</small>
+          {canRestart && (
+            <button className="btn btn--small webrtc-overlay__action" onClick={restart} disabled={restarting}>
+              {restarting ? "Reiniciando…" : "Reiniciar video"}
+            </button>
+          )}
         </div>
       )}
     </div>

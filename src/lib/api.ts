@@ -6,8 +6,12 @@ import type {
   DiscoveredCamera,
   FollowGuide,
   FollowState,
+  ImportResult,
   PtzDirection,
 } from "../types";
+
+/** Cómo está una cámara: contesta, no contesta o no se mueve. */
+export type CameraHealth = "ok" | "no_reply" | "no_ptz";
 
 export const api = {
   // Cameras
@@ -29,10 +33,11 @@ export const api = {
     }),
   ptzStop: (camera_id: string) =>
     invoke<void>("ptz_stop", { cameraId: camera_id }),
-  ptzZoomIn: (camera_id: string) =>
-    invoke<void>("ptz_zoom_in", { cameraId: camera_id }),
-  ptzZoomOut: (camera_id: string) =>
-    invoke<void>("ptz_zoom_out", { cameraId: camera_id }),
+  /** `gentle`: despacio (modo Suave). */
+  ptzZoomIn: (camera_id: string, gentle = false) =>
+    invoke<void>("ptz_zoom_in", { cameraId: camera_id, gentle }),
+  ptzZoomOut: (camera_id: string, gentle = false) =>
+    invoke<void>("ptz_zoom_out", { cameraId: camera_id, gentle }),
   ptzZoomStop: (camera_id: string) =>
     invoke<void>("ptz_zoom_stop", { cameraId: camera_id }),
   ptzHome: (camera_id: string) =>
@@ -45,14 +50,21 @@ export const api = {
     camera_id: string,
     preset_number: number,
     name: string,
-    description?: string,
+    thumbnail?: string | null,
   ) =>
     invoke<CameraPreset>("save_preset", {
-      args: { camera_id, preset_number, name, description },
+      args: { camera_id, preset_number, name, description: null, thumbnail: thumbnail ?? null },
     }),
-  recallPreset: (camera_id: string, preset: number) =>
-    invoke<void>("recall_preset_cmd", { cameraId: camera_id, preset }),
+  /** `gentle`: llega despacio, para cuando la cámara está al aire. */
+  recallPreset: (camera_id: string, preset: number, gentle = false) =>
+    invoke<void>("recall_preset_cmd", { cameraId: camera_id, preset, gentle }),
   deletePreset: (id: string) => invoke<void>("delete_preset", { id }),
+
+  // Estado de la cámara
+  cameraStatus: (camera_id: string) =>
+    invoke<CameraHealth>("camera_status", { cameraId: camera_id }),
+  cameraOwnTrackingOff: (camera_id: string) =>
+    invoke<void>("camera_own_tracking_off", { cameraId: camera_id }),
 
   // Tracker
   startTracker: (camera_id: string) =>
@@ -95,9 +107,18 @@ export const api = {
       label: label ?? null,
       limit,
     }),
+  /** Borra todo el historial; devuelve cuántas filas había. */
+  clearEvents: () => invoke<number>("clear_events"),
+
+  // Copia de seguridad (abren el diálogo de archivos; null si se canceló)
+  exportBackup: (with_passwords: boolean, settings: Record<string, string>) =>
+    invoke<string | null>("export_backup", { withPasswords: with_passwords, settings }),
+  importBackup: () => invoke<ImportResult | null>("import_backup"),
 
   // Streams
   reloadStreams: () => invoke<void>("reload_streams"),
+  /** Cierra y vuelve a abrir el servidor de video (evento `streams-restarted`). */
+  restartVideo: () => invoke<void>("restart_video"),
   webrtcOffer: (slug: string, sdp: string) =>
     invoke<string>("webrtc_offer", { slug, sdp }),
 

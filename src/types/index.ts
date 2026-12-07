@@ -35,7 +35,22 @@ export interface CameraPreset {
   preset_number: number;
   name: string;
   description: string | null;
+  /** Foto pequeña (data URL JPEG) de cómo se veía al guardarla. */
+  thumbnail?: string | null;
   created_at: string;
+}
+
+/** Lo que dejó una copia de seguridad cargada (`import_backup`). */
+export interface ImportResult {
+  summary: {
+    cameras_added: number;
+    cameras_updated: number;
+    presets: number;
+    /** Identificador de la cámara en la copia → el que tiene aquí. */
+    camera_ids: Record<string, string>;
+  };
+  /** Los ajustes de la interfaz que se guardaron con la copia. */
+  settings: Record<string, string> | null;
 }
 
 export interface DetectionEvent {
@@ -101,7 +116,9 @@ export interface FollowGuide {
 
 export interface FollowState {
   camera_slug: string;
-  state: "following" | "searching" | "idle";
+  /** "waiting": se perdió de vista y se la espera para reconocerla por la
+   *  ropa (la cámara no se mueve hasta entonces; `target_id` es null). */
+  state: "following" | "searching" | "waiting" | "idle";
   target_id: number | null;
   /** Por qué se dejó de seguir, cuando `state` es "idle". */
   reason: string | null;

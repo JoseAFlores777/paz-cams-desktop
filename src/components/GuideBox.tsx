@@ -90,7 +90,9 @@ export function GuideBox({ guide, onChange, onCommit, aim, active }: Props) {
     const d = drag.current;
     if (!d) return;
     drag.current = null;
-    onCommit(d.last);
+    // Un clic sin arrastrar no cambia nada: no se manda ni se guarda.
+    const moved = (["x", "y", "w", "h"] as const).some((k) => Math.abs(d.last[k] - d.start[k]) > 0.0005);
+    if (moved) onCommit(d.last);
   };
   const handlers = (mode: Mode) => ({
     onPointerDown: down(mode),

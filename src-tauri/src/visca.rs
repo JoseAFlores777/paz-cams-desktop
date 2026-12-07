@@ -34,6 +34,19 @@ pub fn zoom_wide() -> Vec<u8> {
     vec![0x81, 0x01, 0x04, 0x07, 0x03, 0xff]
 }
 
+/// Zoom con velocidad elegida: p de 0 (lo más lento) a 7. El de arriba usa
+/// la velocidad estándar de la cámara.
+pub fn zoom_tele_speed(p: u8) -> Vec<u8> {
+    vec![0x81, 0x01, 0x04, 0x07, 0x20 | p.min(7), 0xff]
+}
+
+pub fn zoom_wide_speed(p: u8) -> Vec<u8> {
+    vec![0x81, 0x01, 0x04, 0x07, 0x30 | p.min(7), 0xff]
+}
+
+/// Zoom despacio, para la cámara que está al aire.
+pub const ZOOM_SPEED_GENTLE: u8 = 1;
+
 pub fn zoom_stop() -> Vec<u8> {
     vec![0x81, 0x01, 0x04, 0x07, 0x00, 0xff]
 }
@@ -68,6 +81,28 @@ pub fn recall_preset(preset: u8) -> Vec<u8> {
     vec![0x81, 0x01, 0x04, 0x3f, 0x02, p, 0xff]
 }
 
+/// Velocidad con la que la cámara va a una posición guardada ("Preset Speed
+/// Direct" de la lista VISCA de PTZOptics G2): 0x01 lento … 0x18 rápido. Es
+/// un ajuste de la cámara, no de una orden: queda puesto para las siguientes,
+/// así que la app lo manda antes de cada `recall_preset`. Los modelos viejos
+/// pueden no entenderlo (contestan error de sintaxis y van a su velocidad).
+pub fn preset_speed(speed: u8) -> Vec<u8> {
+    vec![0x81, 0x01, 0x06, 0x01, speed.clamp(0x01, 0x18), 0xff]
+}
+
+/// Ir a una posición como siempre.
+pub const PRESET_SPEED_NORMAL: u8 = 0x18;
+/// Ir despacio: Shift + número, el modo Suave y el plan B (que pasa con la
+/// cámara quizá al aire). Sin calibrar con la cámara de la iglesia.
+pub const PRESET_SPEED_GENTLE: u8 = 0x06;
+
+/// Apaga el seguimiento automático propio de las PTZOptics que lo traen.
+/// Mientras está encendido la cámara contesta "no ejecutable" (`90 6x 41 FF`)
+/// al joystick, al zoom y a Inicio.
+pub fn own_tracking_off() -> Vec<u8> {
+    vec![0x81, 0x0a, 0x11, 0x54, 0x03, 0xff]
+}
+
 pub fn set_preset(preset: u8) -> Vec<u8> {
     let p = preset.min(254);
     vec![0x81, 0x01, 0x04, 0x3f, 0x01, p, 0xff]
@@ -98,6 +133,26 @@ mod tests {
 
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{:02x}", x)).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn zoom_con_velocidad() {
+        assert_eq!(hex(&zoom_tele_speed(1)), "81 01 04 07 21 ff");
+        assert_eq!(hex(&zoom_wide_speed(1)), "81 01 04 07 31 ff");
+        assert_eq!(hex(&zoom_tele_speed(9)), "81 01 04 07 27 ff", "p llega hasta 7");
+    }
+
+    #[test]
+    fn velocidad_de_posiciones() {
+        assert_eq!(hex(&preset_speed(PRESET_SPEED_GENTLE)), "81 01 06 01 06 ff");
+        assert_eq!(hex(&preset_speed(PRESET_SPEED_NORMAL)), "81 01 06 01 18 ff");
+        assert_eq!(hex(&preset_speed(0)), "81 01 06 01 01 ff");
+        assert_eq!(hex(&preset_speed(0x30)), "81 01 06 01 18 ff");
+    }
+
+    #[test]
+    fn apagar_el_seguimiento_propio() {
+        assert_eq!(hex(&own_tracking_off()), "81 0a 11 54 03 ff");
     }
 
     #[test]

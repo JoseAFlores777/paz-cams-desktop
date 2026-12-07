@@ -1,4 +1,4 @@
-//! Paz Cams — Camera Management Desktop App
+//! El Calvario Studio — Camera Management Desktop App
 //! Tauri 2 + React frontend + Rust backend + Python sidecar (YOLOv8)
 
 mod autotrack;
@@ -16,6 +16,9 @@ use crate::go2rtc::Go2rtcManager;
 use crate::tracker::TrackerManager;
 use std::time::Duration;
 use tauri::Manager;
+
+/// Días que se guarda el historial de lo que vio el detector.
+const HISTORY_DAYS: i64 = 30;
 
 pub struct AppState {
     pub db: Db,
@@ -54,6 +57,12 @@ pub fn run() {
             }
 
             let db = Db::open(db_path).expect("No se pudo abrir SQLite");
+            // El historial dura 30 días: después se borra solo.
+            match db.delete_events_before(chrono::Utc::now() - chrono::Duration::days(HISTORY_DAYS)) {
+                Ok(0) => {}
+                Ok(n) => log::info!("Historial: se borraron {} visitas de hace más de {} días", n, HISTORY_DAYS),
+                Err(e) => log::warn!("No se pudo limpiar el historial: {:#}", e),
+            }
             app.manage(AppState { db: db.clone() });
 
             let tracker = TrackerManager::new(app.handle().clone(), db.clone());
@@ -119,6 +128,12 @@ pub fn run() {
             commands::list_presets,
             commands::save_preset,
             commands::recall_preset_cmd,
+            commands::camera_status,
+            commands::camera_own_tracking_off,
+            commands::restart_video,
+            commands::clear_events,
+            commands::export_backup,
+            commands::import_backup,
             commands::delete_preset,
             commands::start_tracker,
             commands::stop_tracker,

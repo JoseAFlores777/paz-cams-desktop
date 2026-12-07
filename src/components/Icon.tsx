@@ -44,6 +44,15 @@ const PATHS = {
   ),
   alert: <path d="M12 3 2 20h20L12 3ZM12 10v4M12 17h.01" />,
   close: <path d="M6 6l12 12M18 6 6 18" />,
+  shield: <path d="M12 3 4.5 6v5.5c0 4.6 3.1 8.2 7.5 9.5 4.4-1.3 7.5-4.9 7.5-9.5V6L12 3Z" />,
+  save: <path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19h14" />,
+  upload: <path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 19h14" />,
+  snap: (
+    <>
+      <path d="M3.5 8.5A1.5 1.5 0 0 1 5 7h2.5L9 5h6l1.5 2H19a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5v-9Z" />
+      <circle cx="12" cy="13" r="3.5" />
+    </>
+  ),
 } as const;
 
 export type IconName = keyof typeof PATHS;

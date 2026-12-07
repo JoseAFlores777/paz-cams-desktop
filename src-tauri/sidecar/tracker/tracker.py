@@ -1,5 +1,5 @@
 """
-Paz Cams — Tracker sidecar.
+El Calvario Studio — Tracker sidecar.
 
 Lee RTSP, detecta personas/objetos con YOLOv8 y le da a cada uno un número
 que se mantiene entre cuadros (BoT-SORT, que además compensa el movimiento
@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import os
 import signal
 import sys
@@ -58,7 +59,10 @@ import numpy as np  # type: ignore  # noqa: E402,F401
 
 
 # Etiquetas COCO que nos interesan (las demás se descartan).
-ALLOWED_LABELS = {"person", "car", "motorcycle", "bicycle", "dog", "cat", "backpack", "handbag"}
+# Solo personas: en el templo un auto, un perro o un bolso no se siguen, y
+# sus cajas ("Seguir: Bolso") solo confunden al operador. También es lo único
+# que queda en el historial.
+ALLOWED_LABELS = {"person"}
 
 # Re-emitir 'detection' como nuevo evento si pasan estos segundos sin verlo.
 DETECTION_DEBOUNCE_SEC = 5.0
@@ -431,4 +435,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # Empaquetado, el proceso auxiliar de multiprocessing (lo arranca torch)
+    # vuelve a lanzar este ejecutable con "-c from multiprocessing...". Sin
+    # esto le llega a argparse, falla y Python avisa que pueden quedar
+    # recursos sin liberar. Fuera de PyInstaller no hace nada.
+    multiprocessing.freeze_support()
     sys.exit(main())
