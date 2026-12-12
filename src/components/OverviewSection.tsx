@@ -88,7 +88,11 @@ export function OverviewSection() {
         <input
           type="checkbox"
           checked={draft.enabled}
-          onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
+          onChange={(e) => {
+            setDraft({ ...draft, enabled: e.target.checked });
+            // La primera vez, busca las fuentes NDI sin que haya que pedirlo.
+            if (e.target.checked && draft.source_kind === "ndi" && !draft.source && sources === null) search();
+          }}
         />
         <span>Usar una cámara fija</span>
       </label>
@@ -185,6 +189,11 @@ export function OverviewSection() {
                 ? "Recibiendo el video de la cámara fija."
                 : "Esperando el video de la cámara fija…"}
           </p>
+          {feed.jpeg && (
+            <p className="hint">
+              Siguiente paso: abre cada cámara que se mueve y, en el panel «Cámara fija», toca «Calibrar».
+            </p>
+          )}
         </div>
       )}
 

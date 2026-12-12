@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { api } from "../lib/api";
 import { labelOf } from "../lib/labels";
@@ -157,6 +157,7 @@ const SHORTCUTS: [string[], string][] = [
   [["S"], "Modo Suave: todo despacio"],
   [[MOD_KEY, "1", "…", "9"], "Cambiar de cámara"],
   [["Esc"], "Dejar de seguir"],
+  [[`${MOD_KEY} + clic`], "Agregar o quitar a alguien del encuadre (también con el + de su caja)"],
 ];
 
 /** Velocidades del joystick y las flechas: normales y en modo Suave. */
@@ -396,7 +397,39 @@ function CameraDetail({ id }: { id: string }) {
   const guideChanged = (["x", "y", "w", "h"] as const).some(
     (k) => Math.abs(guide[k] - DEFAULT_GUIDE[k]) > 0.001,
   );
-  const followed = following ? objects.find((o) => o.id === follow?.target_id) : undefined;
+  // Siguiendo a un grupo: sus números; a una persona: la suya.
+  const members = useMemo(
+    () => (follow?.group?.length ? follow.group : follow?.target_id != null ? [follow.target_id] : []),
+    [follow],
+  );
+  const isGroup = (follow?.group?.length ?? 0) > 1;
+  // Se puede agregar o quitar gente del encuadre mientras se sigue (no
+  // mientras se espera, se busca o se apunta).
+  const canGroup = !!camera?.ptz_enabled && follow?.state === "following" && !follow.guided;
+  const followed = useMemo(() => {
+    if (!following) return undefined;
+    const seen = objects.filter((o) => members.includes(o.id));
+    if (seen.length <= 1) return seen[0];
+    // La caja de todas, como la que sigue `group.rs`.
+    const x = Math.min(...seen.map((o) => o.x));
+    const y = Math.min(...seen.map((o) => o.y));
+    const w = Math.max(...seen.map((o) => o.x + o.w)) - x;
+    const h = Math.max(...seen.map((o) => o.y + o.h)) - y;
+    return { ...seen[0], id: -1, x, y, w, h };
+  }, [following, objects, members]);
+
+  /** Agrega o quita a alguien del encuadre: con dos o más, la cámara las
+   *  encuadra juntas y ajusta el zoom para que quepan. */
+  const toggleMember = async (trackId: number) => {
+    if (!camera) return;
+    setFollowError(null);
+    const next = members.includes(trackId) ? members.filter((m) => m !== trackId) : [...members, trackId];
+    try {
+      await api.followGroup(camera.id, next, safe?.preset_number ?? null, guide);
+    } catch (e) {
+      setFollowError(String(e));
+    }
+  };
 
   const releaseFollow = useCallback(() => {
     if (camera) api.releaseTarget(camera.id).catch(console.error);
@@ -620,15 +653,16 @@ function CameraDetail({ id }: { id: string }) {
       <div className="detail">
         <div className="detail__main">
           <div className="detail__stage">
-            <div className="detail__video">
+            <div className="detail__video" id="ptz-stage">
               <WebRtcPlayer slug={camera.slug} videoRef={videoEl} canRestart />
               {boxes.map((o) => {
-                const isTarget = following && follow?.target_id === o.id;
+                const isTarget = following && members.includes(o.id);
                 const kind = o.label === "person" ? null : labelOf(o.label);
-                const tag = isTarget ? "Siguiendo" : kind;
+                const tag = isTarget ? (isGroup ? "En grupo" : "Siguiendo") : kind;
+                const chip = canGroup && o.label === "person" && (!isTarget || isGroup);
                 return (
+                  <Fragment key={o.id}>
                   <button
-                    key={o.id}
                     type="button"
                     className={[
                       "track-box",
@@ -643,12 +677,27 @@ function CameraDetail({ id }: { id: string }) {
                       height: `${o.h * 100}%`,
                     }}
                     disabled={!camera.ptz_enabled}
-                    onClick={() => startFollow(o.id)}
-                    title={isTarget ? "Siguiendo" : `Seguir: ${kind ?? "persona"}`}
-                    aria-label={isTarget ? "Siguiendo" : `Seguir: ${kind ?? "persona"}`}
+                    onClick={(e) =>
+                      canGroup && (e.ctrlKey || e.metaKey || e.shiftKey) ? toggleMember(o.id) : startFollow(o.id)
+                    }
+                    title={isTarget ? tag ?? "Siguiendo" : `Seguir: ${kind ?? "persona"}`}
+                    aria-label={isTarget ? tag ?? "Siguiendo" : `Seguir: ${kind ?? "persona"}`}
                   >
                     {tag && <span className="track-box__tag">{tag}</span>}
                   </button>
+                  {chip && (
+                    <button
+                      type="button"
+                      className={`track-chip${isTarget ? " track-chip--remove" : ""}`}
+                      style={{ left: `${(o.x + o.w) * 100}%`, top: `${o.y * 100}%` }}
+                      onClick={() => toggleMember(o.id)}
+                      title={isTarget ? "Quitar del encuadre" : "Agregar al encuadre: la cámara las encuadra juntas"}
+                      aria-label={isTarget ? "Quitar del encuadre" : "Agregar al encuadre"}
+                    >
+                      <Icon name={isTarget ? "minus" : "plus"} size={14} />
+                    </button>
+                  )}
+                  </Fragment>
                 );
               })}
               {/* Mientras el detector esté prendido, aunque se pierda a quien
@@ -667,7 +716,7 @@ function CameraDetail({ id }: { id: string }) {
                   <span className="dot" />
                   {follow.state === "following" ? (
                     <>
-                      Siguiendo · <kbd>Esc</kbd> para soltar
+                      {isGroup ? `Encuadrando a ${members.length} personas` : "Siguiendo"} · <kbd>Esc</kbd> para soltar
                     </>
                   ) : follow.state === "aiming" ? (
                     <>
@@ -791,7 +840,7 @@ function CameraDetail({ id }: { id: string }) {
         <div className="detail__side">
           <aside className="panel" aria-label="Seguimiento">
             <div className="panel__head">
-              <h3>Seguir a una persona</h3>
+              <h3>Seguir personas</h3>
               <button
                 className="btn btn--ghost btn--icon btn--small"
                 title="Ayuda y atajos de teclado"
@@ -815,6 +864,11 @@ function CameraDetail({ id }: { id: string }) {
                   <li>
                     Si alguien se cruza, espera unos segundos a que reaparezca. Si no vuelve, va al plano
                     seguro y la espera: al verla de nuevo, la reconoce por la ropa y la sigue sola.
+                  </li>
+                  <li>
+                    Para encuadrar a varias personas juntas, sigue a una y toca el + en la caja de las demás
+                    (o {MOD_KEY} + clic). La cámara las mantiene en cuadro y ajusta el zoom para que quepan; el −
+                    quita a alguien. Si tocas el zoom, desde ahí lo manejas tú.
                   </li>
                   <li>Mover la cámara a mano (joystick, Inicio o una posición) deja de seguir; el zoom no.</li>
                   <li>
@@ -863,7 +917,9 @@ function CameraDetail({ id }: { id: string }) {
                 <div className="follow-box__state">
                   <span className="dot" />
                   {follow.state === "following"
-                    ? "Siguiendo"
+                    ? isGroup
+                      ? `Encuadrando a ${members.length} personas`
+                      : "Siguiendo"
                     : follow.state === "aiming"
                       ? "Apuntando…"
                       : follow.guided
@@ -872,6 +928,13 @@ function CameraDetail({ id }: { id: string }) {
                       ? "Esperando a que vuelva"
                       : "Buscando…"}
                 </div>
+                {canGroup && (
+                  <p className="follow-box__note">
+                    {isGroup
+                      ? "La cámara las mantiene juntas en cuadro y ajusta el zoom. Con + y − en sus cajas agregas o quitas personas."
+                      : "Para encuadrar a varias personas juntas, toca el + en la caja de las demás."}
+                  </p>
+                )}
                 {waiting && (
                   <p className="follow-box__note">
                     {safe ? `Se perdió de vista y la cámara fue a «${safe.name}». ` : "Se perdió de vista. "}

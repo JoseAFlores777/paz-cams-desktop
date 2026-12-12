@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { useOverviewFeed, useTracks } from "../hooks/useTrackerEvents";
 import { api } from "../lib/api";
 import {
@@ -89,6 +90,10 @@ export function OverviewPanel({
   const [confirmClear, setConfirmClear] = useState(false);
   const feed = useOverviewFeed(OVERVIEW_SLUG);
   const objects = useTracks(OVERVIEW_SLUG);
+  // Calibrando, la vista general va sobre el video de esta cámara: así se ve
+  // grande y al lado de lo que se está centrando.
+  const [stage, setStage] = useState<HTMLElement | null>(null);
+  useEffect(() => setStage(document.getElementById("ptz-stage")), []);
 
   useEffect(() => {
     api
@@ -147,7 +152,7 @@ export function OverviewPanel({
   const errors = calibration?.summary.errors ?? [];
 
   return (
-    <section className="panel overview-panel" aria-label="Cámara fija">
+    <section className={`panel overview-panel${calibrating ? " overview-panel--calibrating" : ""}`} aria-label="Cámara fija">
       <div className="panel__head">
         <h3>Cámara fija</h3>
         <button
@@ -163,22 +168,39 @@ export function OverviewPanel({
         </button>
       </div>
 
-      {feed.jpeg ? (
+      {feed.jpeg && calibrating && stage ? (
+        createPortal(
+          <div className="overview-pip">
+            <div className="overview-pip__label">Cámara fija · toca a la persona que centraste</div>
+            <OverviewView
+              jpeg={feed.jpeg}
+              objects={objects}
+              highlight={null}
+              selected={selected}
+              pickLabel="Elegir a"
+              onPick={busy ? null : (o) => setSelected(o.id)}
+            />
+            <div className="overview-pip__foot">
+              <span className="hint">
+                {points.length === 0
+                  ? "Ningún punto todavía"
+                  : `${points.length} ${points.length === 1 ? "punto" : "puntos"}${ready ? " · lista" : ""}`}
+              </span>
+              <button className="btn btn--primary btn--small" onClick={savePoint} disabled={busy || selected === null}>
+                <Icon name="plus" size={14} /> {selected === null ? "Toca a la persona" : "Guardar punto"}
+              </button>
+            </div>
+          </div>,
+          stage,
+        )
+      ) : feed.jpeg ? (
         <OverviewView
           jpeg={feed.jpeg}
           objects={objects}
           highlight={linked}
           selected={selected}
-          pickLabel={calibrating ? "Elegir a" : "Apuntar a"}
-          onPick={
-            busy || !camera.ptz_enabled
-              ? null
-              : calibrating
-                ? (o) => setSelected(o.id)
-                : ready
-                  ? aim
-                  : null
-          }
+          pickLabel="Apuntar a"
+          onPick={busy || !camera.ptz_enabled || !ready ? null : aim}
         />
       ) : (
         <p className={feed.error ? "notice notice--warn" : "panel__lead"} role="status">
@@ -191,15 +213,17 @@ export function OverviewPanel({
           <ol className="overview-steps">
             <li>Pide a alguien que se pare en un lugar del escenario.</li>
             <li>Con el joystick o las flechas, déjala al centro del video de esta cámara.</li>
-            <li>Tócala en la vista general de arriba y guarda el punto.</li>
+            <li>Tócala en la cámara fija (sobre el video) y «Guardar punto».</li>
           </ol>
           <p className="hint">
             Repite en {POINTS_ADVISED} o más lugares repartidos: adelante y atrás, a los dos lados y al centro.
             El zoom no importa.
           </p>
-          <button className="btn btn--primary btn--block" onClick={savePoint} disabled={busy || selected === null}>
-            <Icon name="plus" /> {selected === null ? "Toca a la persona arriba" : `Guardar punto (#${selected})`}
-          </button>
+          {!stage && (
+            <button className="btn btn--primary btn--block" onClick={savePoint} disabled={busy || selected === null}>
+              <Icon name="plus" /> {selected === null ? "Toca a la persona" : "Guardar punto"}
+            </button>
+          )}
 
           {calibration && (
             <p className={calibration.summary.ready ? "status-line status-line--ok" : "hint"} role="status">

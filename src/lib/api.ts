@@ -92,6 +92,18 @@ export const api = {
       lostPreset: lost_preset,
       guide,
     }),
+  followGroup: (
+    camera_id: string,
+    track_ids: number[],
+    lost_preset: number | null,
+    guide: FollowGuide,
+  ) =>
+    invoke<void>("follow_group", {
+      cameraId: camera_id,
+      trackIds: track_ids,
+      lostPreset: lost_preset,
+      guide,
+    }),
   setFollowGuide: (camera_id: string, guide: FollowGuide) =>
     invoke<void>("set_follow_guide", { cameraId: camera_id, guide }),
   setFollowLostPreset: (camera_id: string, lost_preset: number | null) =>

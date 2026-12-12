@@ -129,6 +129,8 @@ export interface FollowState {
   guided?: boolean;
   /** Su número en la cámara fija, si se sabe. */
   overview_id?: number | null;
+  /** Siguiendo a un grupo: los números de quienes lo forman (si no, vacío). */
+  group?: number[];
 }
 
 /** El identificador de la cámara fija en los mensajes del detector. */

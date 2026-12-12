@@ -502,6 +502,10 @@ kbd {
 .detail__side { display: flex; flex-direction: column; gap: var(--s3); min-height: 0; min-width: 0; }
 .detail__side > .panel { align-self: stretch; flex: 0 1 auto; }
 .detail__side > .presets-panel { flex-shrink: 10000; min-height: 170px; overflow: hidden; }
+/* Sin alto, después de las posiciones se achica la cámara fija (y se
+   desplaza por dentro); el seguimiento, lo último. */
+.detail__side > .overview-panel { flex-shrink: 100; min-height: 150px; overflow-y: auto; }
+.detail__side > .panel:first-child { overflow-y: auto; }
 
 /* ========== POSICIONES GUARDADAS ========== */
 .preset-grid {
@@ -939,6 +943,28 @@ kbd {
   background: rgba(250, 204, 21, 0.18);
 }
 .track-box--followed .track-box__tag { background: var(--follow); color: #1a1400; }
+/* «+» / «−» en la esquina de una caja: agregar o quitar a alguien del
+   encuadre del grupo. Fuera de la caja (es otro botón). */
+.track-chip {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 2px solid rgb(var(--box));
+  background: var(--surface);
+  color: rgb(var(--box));
+  cursor: pointer;
+  z-index: 2;
+}
+.track-chip:hover,
+.track-chip:focus-visible { background: rgb(var(--box)); color: var(--bg); outline: none; }
+.track-chip--remove { border-color: var(--follow); color: var(--follow); }
+.track-chip--remove:hover,
+.track-chip--remove:focus-visible { background: var(--follow); color: var(--bg); }
 
 /* Cuadro guía: por dentro deja pasar el mouse (para tocar a otra persona);
    solo la etiqueta y las esquinas se arrastran, y solo aparecen con el mouse
@@ -1062,6 +1088,35 @@ kbd {
   border: 1px solid var(--border-strong);
 }
 .overview-panel { gap: var(--s2); }
+.overview-panel > * { flex-shrink: 0; }
+/* Calibrando: la vista general encima del video de la cámara, arriba a la
+   derecha. */
+.overview-pip {
+  position: absolute;
+  top: var(--s3);
+  right: var(--s3);
+  width: 42%;
+  z-index: 3;
+  border: 2px solid var(--brand);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+}
+.overview-pip__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: var(--s2);
+  background: var(--surface-2);
+}
+.overview-pip__label {
+  padding: var(--s1) var(--s2);
+  font-size: var(--fs-xs);
+  color: var(--brand);
+  background: var(--surface-2);
+}
 .overview-view {
   position: relative;
   border-radius: var(--radius-sm);
@@ -1083,7 +1138,9 @@ kbd {
 .overview-box:focus-visible { border-color: rgb(var(--box)); background: rgba(var(--box), 0.2); outline: none; }
 .overview-box:disabled { cursor: default; }
 .overview-box--followed { border-color: var(--follow); }
-.overview-box--selected { border-color: var(--brand); background: rgba(var(--brand-rgb), 0.25); }
+.overview-box--selected { border: 3px solid var(--brand); background: rgba(var(--brand-rgb), 0.35); }
+/* Calibrando, las posiciones se esconden: la calibración necesita el lugar. */
+.detail__side:has(.overview-panel--calibrating) > .presets-panel { display: none; }
 .overview-calibrate { display: flex; flex-direction: column; gap: var(--s2); }
 .overview-steps { margin: 0; padding-left: 18px; color: var(--text-2); font-size: var(--fs-sm); line-height: 1.45; }
 .overview-points { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }

@@ -27,6 +27,7 @@
 //! `AutoTracker` la conecta con los mensajes del tracker y con VISCA.
 
 use crate::db::Camera;
+use crate::group::{Group, GroupZoom, ZoomOrder, GROUP_ID};
 use crate::overview::{self, Calibration, Link, OVERVIEW_SLUG};
 use crate::tracker::{TrackObject, TrackerMessage};
 use crate::visca::{
@@ -125,8 +126,8 @@ const REACQUIRE_AHEAD: Duration = Duration::from_millis(1500);
 /// Ropa ("look": histograma de colores; el parecido va de 0 a 1). Desde
 /// `LOOK_SAME` se ve como la persona seguida; por debajo de `LOOK_DIFFERENT`,
 /// claramente no. Entre medio (dos trajes oscuros) la ropa no decide nada.
-const LOOK_SAME: f32 = 0.7;
-const LOOK_DIFFERENT: f32 = 0.5;
+pub(crate) const LOOK_SAME: f32 = 0.7;
+pub(crate) const LOOK_DIFFERENT: f32 = 0.5;
 /// Cuadros en que tiene que verse sola antes de confiar en su ropa.
 const LOOK_MIN_SAMPLES: u32 = 10;
 /// Cuánto de cada cuadro nuevo entra en lo aprendido de su ropa.
@@ -595,7 +596,7 @@ impl Look {
 
 /// Su ropa, en hasta `MAX_VIEWS` vistas (ver `MAX_VIEWS`).
 #[derive(Debug, Clone, Default)]
-struct Appearance {
+pub(crate) struct Appearance {
     views: Vec<Look>,
     /// Una vista que todavía se está aprendiendo, y cuándo tuvo su último
     /// cuadro.
@@ -604,12 +605,12 @@ struct Appearance {
 
 impl Appearance {
     /// Si ya se conoce su ropa (la primera vista).
-    fn ready(&self) -> bool {
+    pub(crate) fn ready(&self) -> bool {
         self.views.first().is_some_and(Look::ready)
     }
 
     /// Cuánto se parece `look` a ella: a la vista que más se parece.
-    fn like(&self, look: &[f32]) -> f32 {
+    pub(crate) fn like(&self, look: &[f32]) -> f32 {
         let pending = self.new_view.as_ref().map(|(l, _)| l).filter(|l| l.samples >= NEW_VIEW_HINT);
         self.views
             .iter()
@@ -622,7 +623,7 @@ impl Appearance {
     /// Un cuadro en que se la ve sola. `safe`: con su mismo número desde
     /// hace rato y sin nadie cerca (ver `MAX_VIEWS`); solo así se aprende una
     /// vista nueva. Devuelve si aprendió una.
-    fn learn(&mut self, look: &[f32], safe: bool, now: Instant) -> bool {
+    pub(crate) fn learn(&mut self, look: &[f32], safe: bool, now: Instant) -> bool {
         if self.new_view.as_ref().is_some_and(|(_, at)| now.duration_since(*at) > NEW_VIEW_FORGET) {
             self.new_view = None;
         }
@@ -676,13 +677,13 @@ fn similarity(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Si `o` no se tapa con nadie de su clase en el cuadro.
-fn alone(o: &TrackObject, objects: &[TrackObject]) -> bool {
+pub(crate) fn alone(o: &TrackObject, objects: &[TrackObject]) -> bool {
     objects.iter().all(|p| p.id == o.id || p.label != o.label || !overlap(o, p))
 }
 
 /// Si las cajas de `a` y `b` coinciden tanto que son la misma persona (ver
 /// `DUPLICATE_IOU`).
-fn duplicate(a: &TrackObject, b: &TrackObject) -> bool {
+pub(crate) fn duplicate(a: &TrackObject, b: &TrackObject) -> bool {
     let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
     let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
     if w <= 0.0 || h <= 0.0 {
@@ -911,6 +912,21 @@ impl Follow {
 
     pub fn target_id(&self) -> u32 {
         self.target_id
+    }
+
+    /// El centro del cuadro guía (fracciones del cuadro).
+    pub fn guide_center(&self) -> (f32, f32) {
+        self.guide.center()
+    }
+
+    /// La caja que se sigue saltó sin que nadie se moviera (en un grupo,
+    /// alguien salió o volvió): se olvida lo que se sabía de su paso, para no
+    /// tomar el salto por una carrera.
+    pub fn forget_motion(&mut self) {
+        self.samples.clear();
+        self.velocity_before = None;
+        self.pace_before = None;
+        self.walking = [false; 2];
     }
 
     pub fn phase(&self) -> Phase {
@@ -2288,6 +2304,8 @@ pub struct FollowState {
     pub guided: bool,
     /// Su número en la vista general, si se sabe.
     pub overview_id: Option<u32>,
+    /// Siguiendo a un grupo: los números de quienes lo forman (si no, vacío).
+    pub group: Vec<u32>,
 }
 
 impl FollowState {
@@ -2299,6 +2317,7 @@ impl FollowState {
             reason,
             guided: false,
             overview_id: None,
+            group: Vec::new(),
         }
     }
 }
@@ -2318,6 +2337,9 @@ struct Slot {
     link: Link,
     /// La última posición que se mandó yendo hacia ella con la cámara fija.
     guide_sent: Option<((i16, i16), Instant)>,
+    /// Si se sigue a un grupo (ver `group.rs`), y su zoom.
+    group: Option<Group>,
+    group_zoom: GroupZoom,
 }
 
 /// La PTZ va hacia quien el operador tocó en la vista general.
@@ -2425,6 +2447,10 @@ impl AutoTracker {
                     return;
                 };
                 slot.last_frame = now;
+                if slot.group.is_some() {
+                    self.group_frame(&mut inner, camera_slug, objects, now).await;
+                    return;
+                }
                 let step = slot.follow.on_frame(objects, now);
                 self.apply(&mut inner, camera_slug, step).await;
                 self.update_link(&mut inner, camera_slug, now);
@@ -2451,7 +2477,8 @@ impl AutoTracker {
         for slug in slugs {
             let calibrated = inner.overview.calibration(&slug).is_some();
             let Some(slot) = inner.follows.get_mut(&slug) else { continue };
-            let every = if slot.follow.is_zooming() { ZOOM_POLL_ZOOMING } else { ZOOM_POLL_EVERY };
+            let zooming = slot.follow.is_zooming() || slot.group_zoom.is_moving();
+            let every = if zooming { ZOOM_POLL_ZOOMING } else { ZOOM_POLL_EVERY };
             if now.duration_since(slot.zoom_asked) >= every {
                 slot.zoom_asked = now;
                 self.ask_zoom(&slug, &slot.ip, slot.port);
@@ -2630,6 +2657,8 @@ impl AutoTracker {
                 position_asked: aim.position_asked,
                 link: Link::to(aim.overview_id),
                 guide_sent: None,
+                group: None,
+                group_zoom: GroupZoom::new(now),
             },
         );
         self.emit_state(inner, slug);
@@ -2759,10 +2788,107 @@ impl AutoTracker {
                 position_asked: now,
                 link: Link::default(),
                 guide_sent: None,
+                group: None,
+                group_zoom: GroupZoom::new(now),
             },
         );
         self.emit_state(&inner, &camera.slug);
         Ok(())
+    }
+
+    /// Sigue a un grupo: encuadra a todas las de `ids` y mueve el zoom para
+    /// que quepan (ver `group.rs`). Con un solo número es el seguimiento de
+    /// siempre. Si ya se seguía a un grupo, conserva la ropa aprendida.
+    pub async fn follow_group(
+        &self,
+        camera: &Camera,
+        ids: &[u32],
+        lost_preset: Option<u8>,
+        guide: Guide,
+    ) -> Result<(), String> {
+        if let [id] = ids {
+            return self.follow(camera, *id, lost_preset, guide).await;
+        }
+        if ids.is_empty() {
+            self.release(&camera.slug, None).await;
+            return Ok(());
+        }
+        if !camera.ptz_enabled {
+            return Err("Esta cámara no tiene el PTZ habilitado.".into());
+        }
+        let now = Instant::now();
+        let mut inner = self.inner.lock().await;
+        let objects = match inner.latest.get(&camera.slug) {
+            Some((at, objects)) if now.duration_since(*at) < Duration::from_secs(2) => objects.clone(),
+            _ => return Err("El detector no está mandando imagen de esta cámara.".into()),
+        };
+        let previous = inner.follows.get(&camera.slug).and_then(|s| s.group.clone());
+        let mut group = Group::start(&objects, ids, previous.as_ref(), now)
+            .ok_or_else(|| "Esas personas ya no están en pantalla.".to_string())?;
+        let union = group.update(&objects, now).union.ok_or_else(|| "Esas personas ya no están en pantalla.".to_string())?;
+        let mut follow = Follow::start(std::slice::from_ref(&union), GROUP_ID, lost_preset, now).expect("la caja está");
+        follow.set_guide(guide);
+        log::info!("Siguiendo al grupo {:?} en {}", group.ids(), camera.slug);
+        self.ask_zoom(&camera.slug, &camera.ip_address, camera.visca_port);
+        inner.aims.remove(&camera.slug);
+        // El zoom que el operador ya tocó en este seguimiento sigue siendo suyo.
+        let mut zoom = GroupZoom::new(now);
+        if let Some(old) = inner.follows.get(&camera.slug) {
+            if old.group_zoom.is_moving() {
+                send(&camera.ip_address, camera.visca_port, &zoom_stop()).await;
+            }
+            if old.group_zoom.is_manual() {
+                zoom.manual();
+            }
+        }
+        inner.follows.insert(
+            camera.slug.clone(),
+            Slot {
+                ip: camera.ip_address.clone(),
+                port: camera.visca_port,
+                follow,
+                last_frame: now,
+                zoom_asked: now,
+                position: None,
+                position_asked: now,
+                link: Link::default(),
+                guide_sent: None,
+                group: Some(group),
+                group_zoom: zoom,
+            },
+        );
+        self.emit_state(&inner, &camera.slug);
+        Ok(())
+    }
+
+    /// Un cuadro de una cámara que sigue a un grupo: la caja de todas va al
+    /// seguimiento y el zoom se ajusta para que quepan.
+    async fn group_frame(&self, inner: &mut Inner, slug: &str, objects: &[TrackObject], now: Instant) {
+        let Some(slot) = inner.follows.get_mut(slug) else { return };
+        let Some(group) = slot.group.as_mut() else { return };
+        let frame = group.update(objects, now);
+        if frame.changed {
+            slot.follow.forget_motion();
+            slot.group_zoom.unsettle(now);
+        }
+        let union: Vec<TrackObject> = frame.union.iter().cloned().collect();
+        let step = slot.follow.on_frame(&union, now);
+        let steady = slot.follow.phase() == Phase::Following && !slot.follow.is_guided();
+        let order = slot.group_zoom.decide(frame.union.as_ref(), steady, slot.follow.guide_center().0, now);
+        let (ip, port) = (slot.ip.clone(), slot.port);
+        if let Some(order) = order {
+            let bytes = match order {
+                ZoomOrder::Wide(speed) => zoom_wide_speed(speed),
+                ZoomOrder::Tele(speed) => zoom_tele_speed(speed),
+                ZoomOrder::Stop => zoom_stop(),
+            };
+            log::debug!("{slug}: zoom del grupo {order:?}");
+            send(&ip, port, &bytes).await;
+        }
+        self.apply(inner, slug, step).await;
+        if frame.changed || frame.renumbered {
+            self.emit_state(inner, slug);
+        }
     }
 
     /// Cambia el cuadro guía del seguimiento en curso, si hay uno.
@@ -2776,6 +2902,7 @@ impl AutoTracker {
     pub async fn manual_zoom(&self, slug: &str) {
         if let Some(slot) = self.inner.lock().await.follows.get_mut(slug) {
             slot.follow.manual_zoom();
+            slot.group_zoom.manual();
         }
     }
 
@@ -2821,7 +2948,7 @@ impl AutoTracker {
         if slot.follow.is_moving() || slot.follow.is_guided() {
             send(&slot.ip, slot.port, &pan_tilt_stop()).await;
         }
-        if slot.follow.is_zooming() {
+        if slot.follow.is_zooming() || slot.group_zoom.is_moving() {
             send(&slot.ip, slot.port, &zoom_stop()).await;
         }
         log::info!("Se dejó de seguir en {} ({:?})", slug, reason);
@@ -2888,6 +3015,7 @@ fn state_of(inner: &Inner, slug: &str) -> FollowState {
             reason: None,
             guided: true,
             overview_id: Some(aim.overview_id),
+            group: Vec::new(),
         };
     }
     match inner.follows.get(slug) {
@@ -2899,10 +3027,13 @@ fn state_of(inner: &Inner, slug: &str) -> FollowState {
                 Phase::Waiting => "waiting",
             },
             // Esperándola, su número de antes ya no es de nadie en pantalla.
-            target_id: (slot.follow.phase() != Phase::Waiting).then(|| slot.follow.target_id()),
+            // Con un grupo, el número es el de una caja que no se ve.
+            target_id: (slot.follow.phase() != Phase::Waiting && slot.group.is_none())
+                .then(|| slot.follow.target_id()),
             reason: None,
             guided: slot.follow.is_guided(),
             overview_id: slot.link.id,
+            group: slot.group.as_ref().map(Group::ids).unwrap_or_default(),
         },
         None => FollowState::idle(slug, None),
     }
@@ -2945,6 +3076,43 @@ mod tests {
 
     fn ms(t0: Instant, n: u64) -> Instant {
         t0 + Duration::from_millis(n)
+    }
+
+    /// Un grupo de dos, quieto; a los 2 s una sale del cuadro. Devuelve la
+    /// velocidad de pan más alta que se mandó después.
+    fn grupo_que_pierde_a_una(forget: bool) -> u8 {
+        let t0 = Instant::now();
+        let both = [person(1, 0.35, 0.5), person(2, 0.65, 0.5)];
+        let mut group = Group::start(&both, &[1, 2], None, t0).unwrap();
+        let union = group.update(&both, t0).union.unwrap();
+        let mut f = Follow::start(&[union], GROUP_ID, None, t0).unwrap();
+        f.set_zoom(0x1000);
+        let mut fastest = 0;
+        for i in 1..120u64 {
+            let now = ms(t0, i * 33);
+            let seen: Vec<TrackObject> = if i < 60 { both.to_vec() } else { vec![person(1, 0.35, 0.5)] };
+            let frame = group.update(&seen, now);
+            if frame.changed && forget {
+                f.forget_motion();
+            }
+            let step = f.on_frame(&frame.union.into_iter().collect::<Vec<_>>(), now);
+            if i >= 60 {
+                for c in &step.commands {
+                    if let Command::Move(m) = c {
+                        fastest = fastest.max(m.pan_speed);
+                    }
+                }
+            }
+        }
+        fastest
+    }
+
+    #[test]
+    fn un_grupo_que_pierde_a_una_se_reencuadra_sin_tirones() {
+        let (with, without) = (grupo_que_pierde_a_una(true), grupo_que_pierde_a_una(false));
+        eprintln!("con forget_motion {with}, sin {without}");
+        assert!(with > 0, "se reencuadra con la que queda");
+        assert!(with < without, "sin olvidar el paso, el salto parece una carrera");
     }
 
     #[test]

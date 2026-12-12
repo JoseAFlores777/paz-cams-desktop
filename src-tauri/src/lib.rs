@@ -6,6 +6,7 @@ mod commands;
 mod db;
 mod discovery;
 mod go2rtc;
+mod group;
 mod tracker;
 mod overview;
 mod update;
@@ -198,6 +199,7 @@ pub fn run() {
             commands::stop_tracker,
             commands::is_tracker_running,
             commands::follow_target,
+            commands::follow_group,
             commands::set_follow_guide,
             commands::set_follow_lost_preset,
             commands::release_target,

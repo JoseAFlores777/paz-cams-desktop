@@ -341,6 +341,22 @@ pub async fn follow_target(
     auto.follow(&cam, track_id, lost_preset, guide.unwrap_or_default()).await
 }
 
+/// Sigue a varias personas juntas (`track_ids`): la cámara las encuadra a
+/// todas y ajusta el zoom para que quepan. Con un número, es `follow_target`;
+/// sin ninguno, suelta.
+#[tauri::command]
+pub async fn follow_group(
+    camera_id: String,
+    track_ids: Vec<u32>,
+    lost_preset: Option<u8>,
+    guide: Option<Guide>,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<(), String> {
+    let cam = find_camera(&state, &camera_id)?;
+    auto.follow_group(&cam, &track_ids, lost_preset, guide.unwrap_or_default()).await
+}
+
 /// El operador movió o cambió de tamaño el cuadro guía: vale desde ya para
 /// el seguimiento en curso.
 #[tauri::command]
