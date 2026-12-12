@@ -820,6 +820,11 @@ impl Follow {
         self.zoom = Some(zoom);
     }
 
+    /// El zoom que contestó la cámara, si contestó.
+    pub fn zoom(&self) -> Option<u16> {
+        self.zoom
+    }
+
     /// Si el seguimiento está moviendo el zoom.
     pub fn is_zooming(&self) -> bool {
         self.zoom_goal.is_some()
@@ -2466,6 +2471,7 @@ impl AutoTracker {
                     return;
                 }
                 let step = slot.follow.on_frame(objects, now);
+                self.single_zoom(&mut inner, camera_slug, objects, now).await;
                 self.apply(&mut inner, camera_slug, step).await;
                 self.update_link(&mut inner, camera_slug, now);
             }
@@ -2866,7 +2872,7 @@ impl AutoTracker {
                 send(&camera.ip_address, camera.visca_port, &zoom_stop()).await;
             }
             if old.group_zoom.is_manual() {
-                zoom.manual();
+                zoom.manual(now);
             }
         }
         inner.follows.insert(
@@ -2921,6 +2927,26 @@ impl AutoTracker {
         }
     }
 
+    /// Siguiendo a una persona: abre el zoom si se le corta la cabeza y no
+    /// cabe, y lo devuelve despacio al quedarse quieta (ver `group.rs`).
+    async fn single_zoom(&self, inner: &mut Inner, slug: &str, objects: &[TrackObject], now: Instant) {
+        let Some(slot) = inner.follows.get_mut(slug) else { return };
+        let follow = &slot.follow;
+        let target = objects.iter().find(|o| o.id == follow.target_id());
+        // El zoom inteligente de esperarla (y de volver a ella) va primero.
+        let steady = follow.phase() == Phase::Following && !follow.is_guided() && !follow.is_zooming();
+        let order = slot.group_zoom.decide_single(target, steady, follow.is_moving(), follow.zoom(), now);
+        if let Some(order) = order {
+            let bytes = match order {
+                ZoomOrder::Wide(speed) => zoom_wide_speed(speed),
+                ZoomOrder::Tele(speed) => zoom_tele_speed(speed),
+                ZoomOrder::Stop => zoom_stop(),
+            };
+            log::debug!("{slug}: zoom para que quepa {order:?}");
+            send(&slot.ip, slot.port, &bytes).await;
+        }
+    }
+
     /// Con la cámara quieta y el grupo centrado: quiénes son en la vista
     /// general. Solo si ahí caen en el cuadro tantas como se ven aquí (si no,
     /// hay alguien más y no se sabe quién es quién: queda lo de antes).
@@ -2956,7 +2982,7 @@ impl AutoTracker {
     pub async fn manual_zoom(&self, slug: &str) {
         if let Some(slot) = self.inner.lock().await.follows.get_mut(slug) {
             slot.follow.manual_zoom();
-            slot.group_zoom.manual();
+            slot.group_zoom.manual(Instant::now());
         }
     }
 

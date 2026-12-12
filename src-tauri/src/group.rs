@@ -251,20 +251,53 @@ pub enum ZoomOrder {
     Stop,
 }
 
-/// El zoom automático del grupo: que quepan todas, con aire.
+// Una sola persona (José, 2026-12-12: caminando, «le corta la cabeza»): el
+// zoom se abre solo si su caja queda cortada arriba (la cabeza) y además abajo
+// o muy alta, y se vuelve a cerrar despacio, hasta el zoom que tenía, cuando
+// se queda quieta. El zoom que eligió el operador manda: nunca se cierra más.
+
+/// La caja está cortada si llega a menos de esto del borde.
+const CUT: f32 = 0.01;
+/// Cortada arriba y con este alto (o más) no cabe con solo subir la cámara.
+const SINGLE_OUT_H: f32 = 0.75;
+/// Tan alta, se abre aunque no esté cortada: no queda aire para la cabeza.
+const SINGLE_MAX_H: f32 = 0.95;
+/// Se deja de abrir cuando cabe así, con la cabeza a esto del borde.
+const SINGLE_FITS_H: f32 = 0.72;
+const SINGLE_HEAD_AIR: f32 = 0.03;
+/// Se cierra (de vuelta) solo si queda más chica que esto, y hasta esto.
+const SINGLE_IN_H: f32 = 0.65;
+const SINGLE_IN_STOP_H: f32 = 0.7;
+/// Quieta este rato antes de cerrar.
+const SINGLE_STILL: Duration = Duration::from_secs(2);
+/// Tras tocar el zoom el operador, cuánto se espera para volver a abrirlo
+/// solo si se le corta la cabeza.
+const SINGLE_MANUAL_PAUSE: Duration = Duration::from_secs(3);
+/// Margen para dar por llegado el zoom de antes (unidades VISCA).
+const SINGLE_CLOSE: u16 = 0x0100;
+
+/// El zoom automático: con un grupo, que quepan todas con aire; con una
+/// persona, que no se le corte la cabeza (ver `decide_single`).
 #[derive(Debug, Clone)]
 pub struct GroupZoom {
     /// Hacia dónde se mueve (`true`: abrir) y desde cuándo.
     moving: Option<(bool, Instant)>,
     /// Desde cuándo está tranquilo (sin mover el zoom ni cambiar el grupo).
     calm_since: Instant,
-    /// El operador tocó el zoom: ya no se mueve solo.
-    manual: bool,
+    /// Cuándo tocó el zoom el operador. Con un grupo, desde ahí el zoom es
+    /// suyo; con una persona, se espera `SINGLE_MANUAL_PAUSE` y el zoom que
+    /// dejó pasa a ser el de referencia (no se cierra más que eso).
+    manual: Option<Instant>,
+    /// Con una persona: si se abrió el zoom solo, y el zoom que tenía
+    /// antes (si la cámara lo dijo), para volver a él.
+    opened: Option<Option<u16>>,
+    /// Desde cuándo la cámara no gira (con una persona).
+    still_since: Instant,
 }
 
 impl GroupZoom {
     pub fn new(now: Instant) -> Self {
-        Self { moving: None, calm_since: now, manual: false }
+        Self { moving: None, calm_since: now, manual: None, opened: None, still_since: now }
     }
 
     pub fn is_moving(&self) -> bool {
@@ -272,13 +305,14 @@ impl GroupZoom {
     }
 
     pub fn is_manual(&self) -> bool {
-        self.manual
+        self.manual.is_some()
     }
 
-    /// El operador movió el zoom: desde ahora lo maneja él.
-    pub fn manual(&mut self) {
-        self.manual = true;
+    /// El operador movió el zoom (ver `manual`).
+    pub fn manual(&mut self, now: Instant) {
+        self.manual = Some(now);
         self.moving = None;
+        self.opened = None;
     }
 
     /// Cambió quién cuenta en el grupo: esperar antes de cerrar.
@@ -286,11 +320,89 @@ impl GroupZoom {
         self.calm_since = now;
     }
 
+    /// Con una persona: qué mandar con este cuadro. `target`: su caja, si se
+    /// ve; `steady`: si se la sigue normalmente; `turning`: si la cámara
+    /// gira; `zoom`: el zoom que contestó la cámara.
+    pub fn decide_single(
+        &mut self,
+        target: Option<&TrackObject>,
+        steady: bool,
+        turning: bool,
+        zoom: Option<u16>,
+        now: Instant,
+    ) -> Option<ZoomOrder> {
+        if turning {
+            self.still_since = now;
+        }
+        if self.manual.is_some_and(|at| now.duration_since(at) < SINGLE_MANUAL_PAUSE) {
+            return None;
+        }
+        let Some(b) = target.filter(|_| steady) else {
+            return self.moving.take().map(|_| ZoomOrder::Stop);
+        };
+        let top_cut = b.y < CUT;
+        let bottom_cut = b.y + b.h > 1.0 - CUT;
+        let too_big = (top_cut && (bottom_cut || b.h >= SINGLE_OUT_H)) || b.h > SINGLE_MAX_H;
+        match self.moving {
+            Some((true, since)) => {
+                let fits = !top_cut && b.h <= SINGLE_FITS_H && b.y >= SINGLE_HEAD_AIR;
+                if fits || now.duration_since(since) > MAX_RUN {
+                    self.moving = None;
+                    return Some(ZoomOrder::Stop);
+                }
+                None
+            }
+            Some((false, since)) => {
+                if too_big {
+                    self.moving = Some((true, now));
+                    return Some(ZoomOrder::Wide(SPEED_OUT));
+                }
+                let back = match (self.opened, zoom) {
+                    (Some(Some(home)), Some(z)) => z.saturating_add(SINGLE_CLOSE) >= home,
+                    _ => false,
+                };
+                let enough = back || b.h >= SINGLE_IN_STOP_H || top_cut;
+                if enough || turning || now.duration_since(since) > MAX_RUN {
+                    self.moving = None;
+                    if enough {
+                        self.opened = None;
+                    }
+                    return Some(ZoomOrder::Stop);
+                }
+                None
+            }
+            None => {
+                if too_big {
+                    // El zoom de antes se recuerda solo la primera vez: al
+                    // abrir más, se vuelve al que eligió el operador.
+                    if self.opened.is_none() {
+                        self.opened = Some(zoom);
+                    }
+                    self.moving = Some((true, now));
+                    return Some(ZoomOrder::Wide(SPEED_OUT));
+                }
+                let still = !turning && now.duration_since(self.still_since) >= SINGLE_STILL;
+                let below_home = match (self.opened, zoom) {
+                    (Some(Some(home)), Some(z)) => z.saturating_add(SINGLE_CLOSE) < home,
+                    // Sin saber el zoom de antes: se cierra hasta que se vea
+                    // de nuevo grande (`SINGLE_IN_STOP_H`).
+                    (Some(_), _) => true,
+                    (None, _) => false,
+                };
+                if below_home && still && !top_cut && b.h < SINGLE_IN_H {
+                    self.moving = Some((false, now));
+                    return Some(ZoomOrder::Tele(SPEED_IN));
+                }
+                None
+            }
+        }
+    }
+
     /// Qué mandar con este cuadro. `union`: la caja del grupo, si se ve.
     /// `steady`: si se la sigue normalmente (no se busca ni se va adonde la
     /// ve la cámara fija). `center_x`: el centro del cuadro guía.
     pub fn decide(&mut self, union: Option<&TrackObject>, steady: bool, center_x: f32, now: Instant) -> Option<ZoomOrder> {
-        if self.manual {
+        if self.manual.is_some() {
             return None;
         }
         let Some(u) = union.filter(|_| steady) else {
@@ -476,6 +588,63 @@ mod tests {
         assert_eq!(z.decide(Some(&caja(0.0, 0.2, 0.3)), true, 0.5, ms(t0, 6000)), None);
     }
 
+    fn alguien(y: f32, h: f32) -> TrackObject {
+        TrackObject { id: 1, label: "person".into(), score: 0.9, x: 0.45, y, w: 0.1, h, look: None }
+    }
+
+    #[test]
+    fn a_una_persona_cortada_arriba_y_abajo_le_abre_el_zoom_y_al_quedarse_quieta_vuelve() {
+        let t0 = Instant::now();
+        let mut z = GroupZoom::new(t0);
+        // Bien encuadrada (de cuerpo entero, con aire): nada.
+        assert_eq!(z.decide_single(Some(&alguien(0.1, 0.6)), true, false, Some(0x3000), t0), None);
+        // Un plano medio que corta las piernas, con la cabeza dentro: nada.
+        assert_eq!(z.decide_single(Some(&alguien(0.1, 0.9)), true, true, Some(0x3000), ms(t0, 100)), None);
+        // Camina hacia la cámara: cortada arriba y abajo. Abre.
+        assert_eq!(
+            z.decide_single(Some(&alguien(0.0, 1.0)), true, true, Some(0x3000), ms(t0, 200)),
+            Some(ZoomOrder::Wide(SPEED_OUT))
+        );
+        assert_eq!(z.decide_single(Some(&alguien(0.0, 0.9)), true, true, Some(0x2800), ms(t0, 600)), None);
+        assert_eq!(
+            z.decide_single(Some(&alguien(0.1, 0.7)), true, true, Some(0x2000), ms(t0, 1000)),
+            Some(ZoomOrder::Stop)
+        );
+        // Caminando todavía: no cierra.
+        assert_eq!(z.decide_single(Some(&alguien(0.2, 0.5)), true, true, Some(0x2000), ms(t0, 2000)), None);
+        // Quieta 2 s: cierra despacio hasta el zoom de antes.
+        assert_eq!(z.decide_single(Some(&alguien(0.2, 0.5)), true, false, Some(0x2000), ms(t0, 3000)), None);
+        assert_eq!(
+            z.decide_single(Some(&alguien(0.2, 0.5)), true, false, Some(0x2000), ms(t0, 4100)),
+            Some(ZoomOrder::Tele(SPEED_IN))
+        );
+        assert_eq!(
+            z.decide_single(Some(&alguien(0.15, 0.6)), true, false, Some(0x2F80), ms(t0, 6000)),
+            Some(ZoomOrder::Stop)
+        );
+        // Ya volvió: aunque se vea chica, no cierra más que lo que eligió el
+        // operador.
+        assert_eq!(z.decide_single(Some(&alguien(0.3, 0.3)), true, false, Some(0x2F80), ms(t0, 9000)), None);
+    }
+
+    #[test]
+    fn con_una_persona_el_zoom_manual_manda_un_momento_y_queda_de_referencia() {
+        let t0 = Instant::now();
+        let mut z = GroupZoom::new(t0);
+        z.manual(t0);
+        assert_eq!(z.decide_single(Some(&alguien(0.0, 1.0)), true, true, Some(0x3000), ms(t0, 1000)), None);
+        // Pasada la pausa, si se le corta la cabeza, abre igual…
+        assert_eq!(
+            z.decide_single(Some(&alguien(0.0, 1.0)), true, true, Some(0x3000), ms(t0, 3500)),
+            Some(ZoomOrder::Wide(SPEED_OUT))
+        );
+        // …y no cierra más que el zoom que dejó el operador.
+        z.manual(ms(t0, 4000));
+        for t in [8000, 11000, 14000] {
+            assert_eq!(z.decide_single(Some(&alguien(0.3, 0.3)), true, false, Some(0x1000), ms(t0, t)), None);
+        }
+    }
+
     #[test]
     fn deja_el_zoom_si_se_pierde_el_grupo_o_lo_toca_el_operador() {
         let t0 = Instant::now();
@@ -483,7 +652,7 @@ mod tests {
         assert!(z.decide(Some(&caja(0.0, 0.95, 0.5)), true, 0.5, t0).is_some());
         assert_eq!(z.decide(None, true, 0.5, ms(t0, 100)), Some(ZoomOrder::Stop));
         assert_eq!(z.decide(None, true, 0.5, ms(t0, 200)), None);
-        z.manual();
+        z.manual(ms(t0, 250));
         assert_eq!(z.decide(Some(&caja(0.0, 0.95, 0.5)), true, 0.5, ms(t0, 300)), None);
     }
 }
