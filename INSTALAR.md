@@ -108,7 +108,9 @@ En **Cámaras** → **Guardar copia…** guarda en un archivo las cámaras, sus 
 
 Si después algo no queda bien: **Cámaras** → **Actualizaciones** → **Puntos de restauración** → **«Volver a esta»** en la de antes de actualizar.
 
-**En Mac** (o si tu versión es la 0.1.0), descarga el instalador nuevo y sigue los mismos pasos: se instala encima de la anterior. Tus cámaras, posiciones, fotos y ajustes se conservan. Por si acaso, antes guarda una copia: **Cámaras** → **Guardar copia…**.
+**Si tienes la 0.1.0** (en Windows), la primera vez se instala a mano encima, sin desinstalar: guarda una copia con contraseñas, cierra la app, abre el instalador nuevo y elige «No desinstalar». Si eliges desinstalar, no marques «Eliminar los datos de aplicación». Tus datos están fuera de la carpeta del programa y se conservan. Después ya se actualiza sola.
+
+**En Mac**, descarga el instalador nuevo y sigue los mismos pasos: se instala encima de la anterior. Tus cámaras, posiciones, fotos y ajustes se conservan. Por si acaso, antes guarda una copia: **Cámaras** → **Guardar copia…**.
 
 ## Desinstalar
 

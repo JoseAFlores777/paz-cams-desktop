@@ -225,6 +225,23 @@ La app de Windows se actualiza sola a la última versión publicada:
 
 En Mac la app avisa que hay versión nueva, pero se instala con el `.pkg` como siempre.
 
+### Pasar de la 0.1.0 a la primera versión con actualizaciones
+
+La 0.1.0 no sabe actualizarse: la versión siguiente se instala **una vez a mano, encima**. **No hace falta desinstalar**, y no se pierden cámaras, posiciones, contraseñas ni ajustes:
+
+- Los datos no están en la carpeta del programa. La base (cámaras con sus contraseñas, posiciones con su foto, historial) está en `%APPDATA%\hn.pazopticas.cams\paz-cams.db`. Los ajustes de este equipo (plano seguro, modo Suave, cuadro guía, grilla) están en `%LOCALAPPDATA%\hn.pazopticas.cams\`. El identificador de la app (`hn.pazopticas.cams`) y el instalador (NSIS, `currentUser`) son los mismos en la 0.1.0 y ahora: la versión nueva abre esas mismas carpetas.
+- El instalador nuevo ve la 0.1.0 y pregunta qué hacer. «Desinstalar antes de instalar» (marcada de entrada) y «No desinstalar» conservan los datos. El desinstalador de Tauri solo borra esas carpetas si se marca **«Eliminar los datos de aplicación»**, que viene desmarcada: no la marques.
+- Al abrir, la versión nueva copia la base en `%APPDATA%\hn.pazopticas.cams\respaldos\antes-de-migrar-…` y le corre las migraciones (lo prueba el test `migra_una_base_de_la_version_anterior_sin_perder_nada`).
+
+Pasos en la computadora de la iglesia:
+
+1. En la 0.1.0: **Cámaras → Guardar copia…**, marcando que incluya las contraseñas. Guárdala fuera de la app (por ejemplo, en Documentos o una memoria USB).
+2. Cierra la app.
+3. Descarga `El-Calvario-Studio-<versión>-windows.exe` del release y ábrelo (SmartScreen: «Más información → Ejecutar de todas formas»). Elige **«No desinstalar»**. Si eliges desinstalar, deja **desmarcada** «Eliminar los datos de aplicación».
+4. Abre la app y revisa que estén las cámaras y las posiciones. Si faltara algo: **Cámaras → Cargar copia…** con la del paso 1.
+
+Desde esa versión, las siguientes se instalan solas desde la app. Para eso tiene que haberse compilado con la firma configurada (lo que sigue): una versión compilada sin la clave pública no acepta ninguna actualización, y habría que repetir estos pasos.
+
 ### Configurar la firma y el acceso (una vez)
 
 El plugin de actualizaciones de Tauri solo instala lo que está firmado con la clave del proyecto. En **Settings → Secrets and variables → Actions** del repo:
@@ -234,7 +251,7 @@ El plugin de actualizaciones de Tauri solo instala lo que está firmado con la c
 3. Variable `UPDATER_PUBKEY`: el contenido de `el-calvario-studio.key.pub`. Se compila dentro de la app.
 4. Si el repo sigue privado: secret `UPDATE_READ_TOKEN`, un *fine-grained token* con acceso **solo a este repo** y solo **Contents: Read-only**. Se compila dentro de la app para bajar las versiones; quien tenga el instalador lo puede sacar, y con él leer el código. Sin token, la app solo encuentra versiones si los releases son públicos.
 
-Las apps compiladas antes de esto (0.1.0) no se actualizan solas: la primera versión con actualizaciones se instala a mano, encima, como siempre. Si falta la firma, el workflow compila igual, pero sin `latest.json`: la app avisa de la versión nueva y dice que se instale a mano.
+Las apps compiladas antes de esto (0.1.0) no se actualizan solas: la primera versión con actualizaciones se instala a mano, encima (ver abajo). Si falta la firma, el workflow compila igual, pero sin `latest.json`: la app avisa de la versión nueva y dice que se instale a mano.
 
 ### 6. Compilar en Windows
 
