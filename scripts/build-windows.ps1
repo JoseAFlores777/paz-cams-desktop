@@ -54,8 +54,17 @@ Invoke-Checked { npm ci } "npm ci"
 # «Actualizaciones»). Sin ella, el instalador de siempre.
 if ($env:TAURI_SIGNING_PRIVATE_KEY) {
   Write-Host "    (firmando el instalador para las actualizaciones)"
+  # Tauri revisa la firma contra `plugins.updater.pubkey`, que en
+  # tauri.conf.json queda vacía: sin ponerla aquí falla con "Missing comment in
+  # public key" después de armar el instalador.
+  if (-not $env:EL_CALVARIO_UPDATER_PUBKEY) {
+    throw "Está la clave privada de firma pero falta EL_CALVARIO_UPDATER_PUBKEY (el contenido de el-calvario-studio.key.pub)."
+  }
   $UpdaterConfig = Join-Path $env:TEMP "el-calvario-updater.json"
-  '{"bundle":{"createUpdaterArtifacts":true}}' | Set-Content -Encoding ascii $UpdaterConfig
+  @{
+    bundle  = @{ createUpdaterArtifacts = $true }
+    plugins = @{ updater = @{ pubkey = $env:EL_CALVARIO_UPDATER_PUBKEY.Trim() } }
+  } | ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii $UpdaterConfig
   Invoke-Checked { npx tauri build --bundles $Bundles --config $UpdaterConfig } "tauri build"
 } else {
   Invoke-Checked { npx tauri build --bundles $Bundles } "tauri build"
