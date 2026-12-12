@@ -1241,6 +1241,10 @@ impl Follow {
     /// Ya en la posición que dio la cámara fija: quien quede cerca del
     /// centro del cuadro guía, si puede ser ella.
     fn guided_candidate<'a>(&self, objects: &'a [TrackObject]) -> Option<&'a TrackObject> {
+        // Un grupo vuelve solo cuando `Group` reconoce a las suyas.
+        if self.target_id == GROUP_ID {
+            return None;
+        }
         let model = Some(&self.look).filter(|l| l.ready());
         overview::pick_near(objects, &self.label, self.guide.center(), |o| {
             !self.others.contains(&o.id)
@@ -1363,6 +1367,11 @@ impl Follow {
     ///   el número de otra persona: al cruzarse, BoT-SORT a veces le pasa a
     ///   ella el número de la otra.
     fn reacquire<'a>(&mut self, objects: &'a [TrackObject], now: Instant) -> Option<&'a TrackObject> {
+        // Un grupo no se cambia por nadie: vuelve cuando `Group` reconoce a
+        // las suyas (la caja vuelve con `GROUP_ID`).
+        if self.target_id == GROUP_ID {
+            return None;
+        }
         let (lx, ly) = self.last_box.center();
         let (vx, vy) = self.person_velocity();
         let ahead = now.saturating_duration_since(self.last_seen).min(REACQUIRE_AHEAD).as_secs_f32();
@@ -1406,6 +1415,9 @@ impl Follow {
     /// los dos ya sin taparse, el número seguido no se ve como ella y otro sí,
     /// varios cuadros seguidos. Devuelve ese otro.
     fn swapped<'a>(&mut self, objects: &'a [TrackObject], target: &TrackObject, now: Instant) -> Option<&'a TrackObject> {
+        if self.target_id == GROUP_ID {
+            return None;
+        }
         let model = Some(&self.look).filter(|l| l.ready())?;
         let unlike = target
             .look
@@ -2339,6 +2351,8 @@ struct Slot {
     guide_sent: Option<((i16, i16), Instant)>,
     /// Si se sigue a un grupo (ver `group.rs`), y su zoom.
     group: Option<Group>,
+    /// Quiénes son las del grupo en la vista general.
+    group_link: Vec<u32>,
     group_zoom: GroupZoom,
 }
 
@@ -2580,7 +2594,19 @@ impl AutoTracker {
         let Some(slot) = inner.follows.get(slug) else { return };
         let follow = &slot.follow;
         let lost = follow.phase() != Phase::Following;
-        let target = slot.link.id.and_then(|id| inner.overview.aim_at(slug, id, now));
+        let target = if slot.group.is_some() {
+            // Un grupo: al medio de las que la cámara fija todavía ve.
+            let seen: Vec<(i16, i16)> =
+                slot.group_link.iter().filter_map(|&id| inner.overview.aim_at(slug, id, now)).collect();
+            (!seen.is_empty()).then(|| {
+                let n = seen.len() as i32;
+                let pan = seen.iter().map(|p| i32::from(p.0)).sum::<i32>() / n;
+                let tilt = seen.iter().map(|p| i32::from(p.1)).sum::<i32>() / n;
+                (pan as i16, tilt as i16)
+            })
+        } else {
+            slot.link.id.and_then(|id| inner.overview.aim_at(slug, id, now))
+        };
         let guided = follow.is_guided();
         let Some(target) = target.filter(|_| lost) else {
             if guided {
@@ -2658,6 +2684,7 @@ impl AutoTracker {
                 link: Link::to(aim.overview_id),
                 guide_sent: None,
                 group: None,
+                group_link: Vec::new(),
                 group_zoom: GroupZoom::new(now),
             },
         );
@@ -2789,6 +2816,7 @@ impl AutoTracker {
                 link: Link::default(),
                 guide_sent: None,
                 group: None,
+                group_link: Vec::new(),
                 group_zoom: GroupZoom::new(now),
             },
         );
@@ -2854,6 +2882,7 @@ impl AutoTracker {
                 link: Link::default(),
                 guide_sent: None,
                 group: Some(group),
+                group_link: Vec::new(),
                 group_zoom: zoom,
             },
         );
@@ -2886,8 +2915,33 @@ impl AutoTracker {
             send(&ip, port, &bytes).await;
         }
         self.apply(inner, slug, step).await;
+        self.update_group_link(inner, slug, now);
         if frame.changed || frame.renumbered {
             self.emit_state(inner, slug);
+        }
+    }
+
+    /// Con la cámara quieta y el grupo centrado: quiénes son en la vista
+    /// general. Solo si ahí caen en el cuadro tantas como se ven aquí (si no,
+    /// hay alguien más y no se sabe quién es quién: queda lo de antes).
+    fn update_group_link(&self, inner: &mut Inner, slug: &str, now: Instant) {
+        let Inner { follows, overview, .. } = inner;
+        let (Some(slot), Some(cal), Some(objects)) =
+            (follows.get_mut(slug), overview.calibration(slug), overview.objects(now))
+        else {
+            return;
+        };
+        let Some(group) = slot.group.as_ref() else { return };
+        let Some(still) = slot.follow.centered_since(now) else { return };
+        let Some((position, at)) = slot.position else { return };
+        if at < still + POSITION_AFTER_STOP || now.duration_since(at) > POSITION_FRESH {
+            return;
+        }
+        let mut ids = overview::who_is_in_frame(cal, objects, position, slot.follow.turn_scale());
+        ids.sort_unstable();
+        if ids.len() == group.visible(now) && !ids.is_empty() && ids != slot.group_link {
+            log::info!("En la vista general, el grupo de {} es {:?}", slug, ids);
+            slot.group_link = ids;
         }
     }
 
@@ -3588,6 +3642,32 @@ mod tests {
         assert!(!f.is_guided());
         // Y la sigue como siempre (espera a que el video la muestre quieta).
         assert!(f.on_frame(&[centro], ms(t0, 6266)).commands.is_empty());
+    }
+
+    #[test]
+    fn un_grupo_guiado_por_la_camara_fija_no_se_pasa_a_una_sola_persona() {
+        let t0 = Instant::now();
+        let both = [person(1, 0.4, 0.5), person(2, 0.6, 0.5)];
+        let mut group = Group::start(&both, &[1, 2], None, t0).unwrap();
+        let union = group.update(&both, t0).union.unwrap();
+        let mut f = Follow::start(&[union], GROUP_ID, None, t0).unwrap();
+        f.on_frame(&[], ms(t0, 100));
+        f.on_frame(&[], ms(t0, 1000));
+        f.set_guided(Some(true), ms(t0, 1000));
+        // Sin cámara fija tampoco: perdido el grupo, alguien que aparece
+        // donde estaba no es el grupo.
+        let mut sin = Follow::start(&[group.update(&both, t0).union.unwrap()], GROUP_ID, None, t0).unwrap();
+        sin.on_frame(&[], ms(t0, 100));
+        let c = sin.on_frame(&[person(9, 0.5, 0.5)], ms(t0, 300)).change;
+        assert!(!matches!(c, Some(Change::Reattached { .. } | Change::Reacquired { .. })), "{c:?}");
+        assert_eq!(sin.target_id(), GROUP_ID);
+        // Llegó y alguien quedó al centro: no es el grupo.
+        let paso = f.on_frame(&[person(9, 0.5, 0.5)], ms(t0, 1100));
+        assert!(paso.change.is_none() && f.target_id() == GROUP_ID && f.is_guided());
+        // El grupo vuelve (Group las reconoce): sigue como siempre.
+        let again = group.update(&both, ms(t0, 1200)).union.unwrap();
+        f.on_frame(&[again], ms(t0, 1200));
+        assert!(!f.is_guided() && f.phase() == Phase::Following && f.target_id() == GROUP_ID);
     }
 
     #[test]

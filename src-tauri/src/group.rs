@@ -93,6 +93,11 @@ impl Group {
         Some(group)
     }
 
+    /// Cuántas del grupo se vieron en el último cuadro (`now`).
+    pub fn visible(&self, now: Instant) -> usize {
+        self.members.iter().filter(|m| m.last_seen == now).count()
+    }
+
     /// Los números de quienes forman el grupo.
     pub fn ids(&self) -> Vec<u32> {
         self.members.iter().map(|m| m.id).collect()

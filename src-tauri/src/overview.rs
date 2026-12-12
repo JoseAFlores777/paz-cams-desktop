@@ -247,6 +247,25 @@ pub fn who_is_there(cal: &Calibration, objects: &[TrackObject], position: (i16, 
     }
 }
 
+/// Media fracción del cuadro: quien queda más lejos del centro no se ve.
+const IN_FRAME: f32 = 0.5;
+
+/// Con la PTZ en `position` y la escala `k` de su zoom: quiénes de la vista
+/// general caen dentro de su cuadro (para un grupo: la PTZ no tiene a nadie
+/// en particular al centro). No depende de hacia qué lado crece el pan.
+pub fn who_is_in_frame(cal: &Calibration, objects: &[TrackObject], position: (i16, i16), k: (f32, f32)) -> Vec<u32> {
+    objects
+        .iter()
+        .filter(|o| o.label == "person")
+        .filter(|o| {
+            let (x, y) = ground(o);
+            let (p, t) = cal.aim_f(x, y);
+            (p - f32::from(position.0)).abs() * k.0 <= IN_FRAME && (t - f32::from(position.1)).abs() * k.1 <= IN_FRAME
+        })
+        .map(|o| o.id)
+        .collect()
+}
+
 /// A quién de la vista general corresponde la persona que sigue una PTZ.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Link {
@@ -385,6 +404,19 @@ mod tests {
     fn sample(x: f32, y: f32) -> Sample {
         let (pan, tilt) = ptz(x, y);
         Sample { x, y, pan, tilt }
+    }
+
+    #[test]
+    fn quienes_caen_en_el_cuadro_de_la_ptz() {
+        let samples: Vec<Sample> =
+            [(0.1, 0.5), (0.9, 0.5), (0.5, 0.8), (0.3, 0.6), (0.7, 0.7)].iter().map(|&(x, y)| sample(x, y)).collect();
+        let cal = Calibration::fit(&samples).unwrap();
+        let gente = [person(1, 0.45, 0.6), person(2, 0.55, 0.6), person(3, 0.9, 0.6)];
+        // Apuntando entre la 1 y la 2, con un cuadro de ~400 unidades de pan.
+        let k = (1.0 / 400.0, 1.0 / 250.0);
+        let mut ids = who_is_in_frame(&cal, &gente, ptz(0.5, 0.6), k);
+        ids.sort();
+        assert_eq!(ids, vec![1, 2]);
     }
 
     #[test]
