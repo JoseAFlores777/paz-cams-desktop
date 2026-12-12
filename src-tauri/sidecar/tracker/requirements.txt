@@ -24,5 +24,11 @@ torchvision==0.29.2
 # intenta instalarlo con pip al empezar a seguir, cosa que en la app falla.
 lap>=0.5.12
 
+# NDI, para la cámara fija (vista general), opcional. Las ruedas traen la
+# biblioteca de NDI (licencia del NDI SDK, ver LICENSE): no hay que instalar
+# NDI Tools. Sin esto el detector funciona igual y la cámara fija se conecta
+# por RTSP.
+cyndilib==0.1.4
+
 # Numpy (ultralytics ya lo trae como dep, lo pinneamos para evitar 2.x breaking changes)
 numpy>=1.24,<2.0

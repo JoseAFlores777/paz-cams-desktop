@@ -24,3 +24,9 @@ licencia, que este aviso no cambia:
 - NumPy y lap: licencias BSD.
 - Tauri: licencias MIT y Apache 2.0.
 - React, React Router y Zustand: licencia MIT.
+- cyndilib (recibir video NDI, para la cámara fija opcional): licencia MIT.
+- NDI® SDK (biblioteca libndi, que trae cyndilib): Copyright (C) 2023-2026
+  Vizrt NDI AB, con su licencia (http://ndi.link/ndisdk_license). El aviso
+  completo, con las bibliotecas que usa, va dentro de la app, junto a la
+  biblioteca: Processing.NDI.Lib.Licenses.txt o libndi_licenses.txt.
+  NDI® es una marca registrada de Vizrt NDI AB.

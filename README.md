@@ -317,7 +317,7 @@ Cuándo vio a alguien el detector, por día y por cámara. Las detecciones segui
 
 ## Copia de seguridad
 
-En **Cámaras**, **Guardar copia…** guarda en un archivo las cámaras, sus posiciones (con sus fotos) y los ajustes de este equipo (plano seguro, Suave, cuadro guía, la grilla de En vivo). Las contraseñas de las cámaras van solo si se marca la casilla. **Cargar copia…** lo pone en esta computadora: las cámaras que ya están se actualizan, sus posiciones con el mismo número se reemplazan, y lo demás no se toca. Sirve para preparar otra computadora de la cabina o para recuperar todo.
+En **Cámaras**, **Guardar copia…** guarda en un archivo las cámaras, sus posiciones (con sus fotos), la cámara fija y su calibración, y los ajustes de este equipo (plano seguro, Suave, cuadro guía, la grilla de En vivo). Las contraseñas de las cámaras van solo si se marca la casilla. **Cargar copia…** lo pone en esta computadora: las cámaras que ya están se actualizan, sus posiciones con el mismo número se reemplazan, y lo demás no se toca. Sirve para preparar otra computadora de la cabina o para recuperar todo.
 
 ## Seguir a una persona
 
@@ -330,6 +330,32 @@ En la página de una cámara, a la derecha, **Seguir a una persona**:
 5. Si alguien se cruza y la persona desaparece, la cámara espera unos segundos a que reaparezca cerca o más adelante en su camino (aunque el detector le dé otro número). El detector también anota los colores de la ropa de cada persona: así la app no se pasa a alguien vestido distinto que aparezca donde estaba, y si al cruzarse el detector les intercambia los números, se da cuenta y sigue a la persona correcta. Con dos personas vestidas parecido (dos trajes oscuros), la ropa no ayuda y puede quedarse con la otra. Si no vuelve, va a su **plano seguro** (por ejemplo un plano general) o, si no tiene, se queda quieta, y la **espera** («Esperando a que vuelva»): si vuelve a aparecer, la reconoce por la ropa y la sigue sola. Solo lo hace si una persona se le parece claramente durante un segundo y nadie más se le parece: con dos personas vestidas parecido cerca, o muy pequeña en un plano abierto, no sigue a nadie (tócala). **Cancelar** o **Esc** dejan de esperarla, igual que mover la cámara a mano. Se puede cambiar a mitad de un seguimiento. Por qué dejó de seguir se ve unos segundos sobre el video y queda en el panel.
 
 Necesita PTZ habilitado y el seguimiento automático propio de la cámara apagado (si está encendido, la cámara no obedece; ver Troubleshooting). Con mucho zoom la cámara gira más despacio, y si la persona camina la acompaña a su paso. El primer arranque del detector después de instalar o compilar tarda bastante más (30 s o más) porque macOS revisa sus bibliotecas; los siguientes, ~4 s.
+
+## Cámara fija (opcional)
+
+Una cámara que no se mueve y ve todo el lugar (por ejemplo, un plano general desde el fondo). **No hace falta**: sin ella la app funciona exactamente igual. Con ella, cada cámara que se mueve sabe dónde está cada persona aunque ella misma no la vea:
+
+- **Si pierde a quien sigue** (se tapó, salió del cuadro, la cámara tenía mucho zoom) y la cámara fija todavía la ve, la cámara gira hacia donde está, sin rendirse ni ir al plano seguro, y al llegar sigue a quien quede en el centro del cuadro guía (si se parece por la ropa y no es alguien que ya estaba al lado). Si la cámara fija tampoco la ve, sigue como siempre (busca, espera, plano seguro).
+- **Apuntar tocando**: en la página de la cámara, en el panel **Cámara fija**, se toca a una persona en la vista general y la cámara va hacia ella y la sigue («Apuntando…»; Esc cancela). Necesita el detector de esa cámara encendido. Si al llegar no ve a nadie al centro en 8 s, se detiene y lo dice.
+
+**Configurar** (en **Cámaras → Cámara fija**): marca «Usar una cámara fija» y elige cómo llega el video:
+
+- **NDI**: **Buscar** lista las fuentes NDI de la red (OBS con el plugin NDI, una PTZOptics con NDI|HX, NDI Tools…). Si no aparece (otra subred, o la red no deja pasar el aviso de NDI), escribe la IP del equipo que la manda. La biblioteca de NDI viene dentro de la app: no hace falta instalar NDI Tools.
+- **Dirección RTSP**: la de la cámara, con usuario y contraseña (`rtsp://usuario:contraseña@192.168.0.30:554/2`). Mejor el stream chico: el detector no necesita más.
+
+Guardar la abre: abajo se ve lo que llega. La app corre un detector más para ella (otro proceso como el de cada cámara).
+
+**Calibrar cada cámara** (una vez, y de nuevo si se mueve la cámara fija o la PTZ de su lugar): en la página de la cámara, **Cámara fija → Calibrar**:
+
+1. Pide a alguien que se pare en un lugar del escenario.
+2. Con el joystick o las flechas, déjala al centro del video de esa cámara.
+3. Tócala en la vista general y **Guardar punto**: la app le pregunta a la cámara adónde apunta.
+
+Con 3 puntos ya sirve; mejor 6 o más, repartidos (adelante y atrás, a los dos lados, al centro); desde 8 la app usa una curva que corrige la perspectiva. El zoom no importa. Cada punto dice cuánto se equivoca si se calcula sin él; uno que «no cuadra con los demás» suele ser porque la persona no estaba al centro: bórralo y tómalo de nuevo. La calibración usa los pies de la persona (el piso no cambia con su altura), así que funciona mejor si la cámara fija ve a la gente de cuerpo entero.
+
+La cámara fija, su dirección (la contraseña solo si se marca «Incluir las contraseñas») y los puntos de cada cámara van en la copia de seguridad y en los puntos de restauración.
+
+Para leer la posición de la cámara y mandarla a un lugar, la app usa las órdenes VISCA estándar de posición (`81 09 06 12 FF` y `81 01 06 02 …`), que las PTZOptics aceptan; con otra marca, si al guardar un punto dice «La cámara no dijo adónde apunta», su modelo no las tiene.
 
 ## Configuración recomendada de las PTZOptics
 

@@ -17,6 +17,7 @@ import { Modal, isTypingOrModal } from "./Modal";
 import { PtzJoystick } from "./PtzJoystick";
 import { useCameraHealth } from "../hooks/useCameraHealth";
 import { useFollowState, useTrackerEvents, useTracks } from "../hooks/useTrackerEvents";
+import { OverviewPanel } from "./OverviewPanel";
 import { WebRtcPlayer } from "./WebRtcPlayer";
 
 /** Plano seguro de la cámara (ver `safePresetKey`). Se guarda por cámara en
@@ -111,6 +112,9 @@ function stopReason(reason: string, safeName: string | null): string {
   if (reason === "Control manual") return "Dejó de seguir: moviste la cámara.";
   if (reason === "Se llamó un preset") return "Dejó de seguir: fuiste a una posición guardada.";
   if (reason === "El detector se detuvo") return "Dejó de seguir: se apagó el detector.";
+  if (reason === "No se vio a nadie al centro después de apuntar") {
+    return "La cámara llegó pero no vio a nadie al centro. Toca a la persona en el video.";
+  }
   return `Dejó de seguir: ${reason.charAt(0).toLowerCase()}${reason.slice(1)}.`;
 }
 
@@ -665,6 +669,12 @@ function CameraDetail({ id }: { id: string }) {
                     <>
                       Siguiendo · <kbd>Esc</kbd> para soltar
                     </>
+                  ) : follow.state === "aiming" ? (
+                    <>
+                      Apuntando hacia quien tocaste · <kbd>Esc</kbd> para cancelar
+                    </>
+                  ) : follow.guided ? (
+                    "Yendo adonde la ve la cámara fija…"
                   ) : waiting ? (
                     <>
                       Esperando a que vuelva · <kbd>Esc</kbd> para cancelar
@@ -812,6 +822,11 @@ function CameraDetail({ id }: { id: string }) {
                     pierde de vista a quien sigue.
                   </li>
                   <li>Con la cámara al aire, enciende «Suave»: todo se mueve despacio.</li>
+                  <li>
+                    Si hay una cámara fija (en Cámaras) y esta cámara está calibrada con ella, al perder a
+                    alguien va adonde la ve la cámara fija, y se le puede apuntar tocando a alguien en la vista
+                    general.
+                  </li>
                 </ul>
                 <dl className="shortcuts">
                   {SHORTCUTS.map(([keys, what]) => (
@@ -849,7 +864,11 @@ function CameraDetail({ id }: { id: string }) {
                   <span className="dot" />
                   {follow.state === "following"
                     ? "Siguiendo"
-                    : waiting
+                    : follow.state === "aiming"
+                      ? "Apuntando…"
+                      : follow.guided
+                        ? "Yendo adonde la ve la cámara fija…"
+                        : waiting
                       ? "Esperando a que vuelva"
                       : "Buscando…"}
                 </div>
@@ -861,7 +880,7 @@ function CameraDetail({ id }: { id: string }) {
                   </p>
                 )}
                 <button className="btn btn--big btn--block" onClick={releaseFollow}>
-                  {waiting ? "Cancelar" : "Soltar"} <kbd>Esc</kbd>
+                  {waiting || follow.state === "aiming" ? "Cancelar" : "Soltar"} <kbd>Esc</kbd>
                 </button>
               </div>
             ) : trackerReady && !problem ? (
@@ -929,6 +948,16 @@ function CameraDetail({ id }: { id: string }) {
               </div>
             )}
           </aside>
+
+          {camera.ptz_enabled && (
+            <OverviewPanel
+              camera={camera}
+              follow={follow}
+              trackerOn={trackerOn}
+              lostPreset={safe?.preset_number ?? null}
+              guide={guide}
+            />
+          )}
 
           {camera.ptz_enabled && (
             <section className="panel presets-panel" aria-label="Posiciones guardadas">

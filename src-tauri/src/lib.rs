@@ -7,6 +7,7 @@ mod db;
 mod discovery;
 mod go2rtc;
 mod tracker;
+mod overview;
 mod update;
 mod visca;
 mod visca_client;
@@ -156,6 +157,12 @@ pub fn run() {
                     }
                 }
             });
+            // La cámara fija es opcional: si está configurada, se abre y se
+            // cargan las calibraciones; si no, todo sigue como siempre.
+            let (db_o, tracker_o, auto_o) = (db.clone(), tracker.clone(), auto.clone());
+            tauri::async_runtime::spawn(async move {
+                commands::apply_overview(&db_o, &tracker_o, &auto_o).await;
+            });
             app.manage(auto);
 
             Ok(())
@@ -195,6 +202,14 @@ pub fn run() {
             commands::set_follow_lost_preset,
             commands::release_target,
             commands::get_follow_state,
+            commands::get_overview,
+            commands::set_overview,
+            commands::list_ndi_sources,
+            commands::overview_calibration,
+            commands::add_overview_point,
+            commands::delete_overview_point,
+            commands::clear_overview_points,
+            commands::aim_at_overview,
             commands::reload_streams,
             commands::webrtc_offer,
             commands::list_events,

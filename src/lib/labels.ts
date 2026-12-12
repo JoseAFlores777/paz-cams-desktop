@@ -1,3 +1,4 @@
+import { OVERVIEW_SLUG } from "../types";
 /** Etiquetas del detector (COCO, en inglés) en español, para mostrar. */
 export const labelEs: Record<string, string> = {
   person: "Persona",
@@ -24,7 +25,8 @@ export const slugify = (s: string) =>
 
 /** Un identificador que no esté en `taken` (le agrega _2, _3…). */
 export function uniqueSlug(base: string, taken: Iterable<string>): string {
-  const used = new Set(taken);
+  // "vista-general" es la cámara fija en los mensajes del detector.
+  const used = new Set([...taken, OVERVIEW_SLUG]);
   const root = base || "camara";
   if (!used.has(root)) return root;
   for (let i = 2; ; i++) {

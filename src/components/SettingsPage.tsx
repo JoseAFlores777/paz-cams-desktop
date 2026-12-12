@@ -9,6 +9,7 @@ import type { Camera } from "../types";
 import { DiscoveryModal } from "./DiscoveryModal";
 import { Icon } from "./Icon";
 import { Modal } from "./Modal";
+import { OverviewSection } from "./OverviewSection";
 import { UpdateSection } from "./UpdateSection";
 
 /** Lo de fábrica en las PTZOptics: casi nunca hay que tocarlo. */
@@ -122,6 +123,9 @@ function BackupSection({ onImported }: { onImported: () => void }) {
         added ? count(added, "cámara nueva", "cámaras nuevas") : "",
         updated ? count(updated, "cámara actualizada", "cámaras actualizadas") : "",
         presets ? count(presets, "posición guardada", "posiciones guardadas") : "",
+        result.summary.overview_points
+          ? count(result.summary.overview_points, "punto de calibración", "puntos de calibración")
+          : "",
       ].filter(Boolean);
       setNote({
         tone: "ok",
@@ -140,8 +144,8 @@ function BackupSection({ onImported }: { onImported: () => void }) {
     <section className="settings-section">
       <h3>Copia de seguridad</h3>
       <p className="hint">
-        Guarda las cámaras, sus posiciones y los ajustes de este equipo (plano seguro, modo Suave,
-        cuadro guía) en un archivo, para pasarlos a otra computadora o recuperarlos.
+        Guarda las cámaras, sus posiciones, la cámara fija y su calibración, y los ajustes de este
+        equipo (plano seguro, modo Suave, cuadro guía) en un archivo, para pasarlos a otra computadora o recuperarlos.
       </p>
       <label className="check">
         <input type="checkbox" checked={withPasswords} onChange={(e) => setWithPasswords(e.target.checked)} />
@@ -348,6 +352,7 @@ export function SettingsPage() {
         </table>
       )}
 
+      <OverviewSection />
       {cameras !== null && <BackupSection onImported={reload} />}
       <UpdateSection />
       <AboutSection />

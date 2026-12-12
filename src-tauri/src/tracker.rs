@@ -17,7 +17,8 @@ use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 use tokio::sync::broadcast;
 
-use crate::db::{Camera, DetectionEvent, Db};
+use crate::db::{Camera, DetectionEvent, Db, OverviewCamera};
+use crate::overview::OVERVIEW_SLUG;
 
 /// Una persona u objeto en un cuadro, con el número que le dio BoT-SORT.
 /// La caja va normalizada (0..1) respecto al cuadro.
@@ -70,7 +71,16 @@ pub enum TrackerMessage {
     },
     Error { camera_slug: String, message: String },
     Stopped { camera_slug: String },
+    /// Una foto chica del cuadro (JPEG en data URL): solo la cámara fija, que
+    /// puede llegar por NDI y la interfaz no sabe mostrar.
+    Snapshot { camera_slug: String, jpeg: String },
 }
+
+/// Cada cuánto manda una foto el detector de la cámara fija.
+const OVERVIEW_SNAPSHOT_EVERY: &str = "0.5";
+/// Lo que espera `list_ndi_sources` a que conteste el detector (que busca
+/// 3 s, más lo que tarda en arrancar).
+const NDI_LIST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Ejecutable del detector dentro de los recursos de la app
 /// (bundle.resources lleva sidecar/tracker-dist/ a detector/). La carpeta no
@@ -116,16 +126,93 @@ impl TrackerManager {
     }
 
     pub async fn start(&self, camera: &Camera) -> Result<()> {
-        let id = camera.id.clone();
-        if self.inner.lock().processes.contains_key(&id) {
+        if self.is_running(&camera.id) {
             log::info!("Tracker para {} ya está corriendo", camera.slug);
             return Ok(());
         }
-
         let rtsp_path = tracking_rtsp_path(&camera.rtsp_path);
         let rtsp_url = build_rtsp_url(camera, rtsp_path);
         log::info!("Lanzando tracker para {} (stream {})", camera.slug, rtsp_path);
+        self.spawn(&camera.id, &camera.slug, vec!["--rtsp".into(), rtsp_url]).await
+    }
 
+    /// El detector de la cámara fija (ver `overview.rs`): por NDI o RTSP, y
+    /// con una foto chica cada medio segundo para la interfaz. Si ya corría,
+    /// lo reinicia (cambió la fuente).
+    pub async fn start_overview(&self, o: &OverviewCamera) -> Result<()> {
+        self.stop(OVERVIEW_SLUG).await?;
+        let mut args = match o.source_kind.as_str() {
+            "ndi" => {
+                let mut a = vec!["--ndi".to_string(), o.source.clone()];
+                if let Some(ip) = o.ndi_ip.as_deref().map(str::trim).filter(|ip| !ip.is_empty()) {
+                    a.extend(["--ndi-ip".to_string(), ip.to_string()]);
+                }
+                a
+            }
+            _ => vec!["--rtsp".to_string(), o.source.clone()],
+        };
+        args.extend(["--snapshot-every".to_string(), OVERVIEW_SNAPSHOT_EVERY.to_string()]);
+        log::info!("Lanzando el detector de la cámara fija ({})", o.source_kind);
+        self.spawn(OVERVIEW_SLUG, OVERVIEW_SLUG, args).await
+    }
+
+    /// Las fuentes NDI que se ven en la red (y en `ip`, si se da).
+    pub async fn list_ndi_sources(&self, ip: Option<&str>) -> Result<Vec<String>> {
+        let exe = self.exe()?;
+        let mut args = vec!["--list-ndi".to_string()];
+        if let Some(ip) = ip.map(str::trim).filter(|ip| !ip.is_empty()) {
+            args.extend(["--ndi-ip".to_string(), ip.to_string()]);
+        }
+        let cmd = self.app.shell().command(exe).current_dir(self.work_dir()?).args(args);
+        let out = tokio::time::timeout(NDI_LIST_TIMEOUT, cmd.output())
+            .await
+            .context("El detector tardó demasiado en buscar fuentes NDI")?
+            .context("No se pudo lanzar el detector")?;
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Reply {
+            NdiSources { names: Vec<String> },
+            Error { message: String },
+        }
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            match serde_json::from_str::<Reply>(line.trim()) {
+                Ok(Reply::NdiSources { names }) => return Ok(names),
+                Ok(Reply::Error { message }) => anyhow::bail!(message),
+                Err(_) => {}
+            }
+        }
+        anyhow::bail!("El detector no dijo qué fuentes NDI hay")
+    }
+
+    /// Una app abierta desde Finder trabaja en "/", donde no se puede
+    /// escribir; cualquier archivo que cree el tracker cae en app data.
+    fn work_dir(&self) -> Result<std::path::PathBuf> {
+        self.app.path().app_data_dir().context("No se pudo obtener app data dir")
+    }
+
+    /// El detector es una carpeta (PyInstaller --onedir) que viaja como
+    /// recurso de la app, no un sidecar de un solo archivo: así arranca en
+    /// segundos en vez de desempaquetar ~220 MB cada vez.
+    fn exe(&self) -> Result<std::path::PathBuf> {
+        let exe = self
+            .app
+            .path()
+            .resolve(TRACKER_EXE, BaseDirectory::Resource)
+            .context("No se pudo ubicar la carpeta de recursos de la app")?;
+        if !exe.exists() {
+            anyhow::bail!(
+                "Falta el detector en {}. Corre src-tauri/sidecar/tracker/build.sh (build.ps1 en Windows) y vuelve a compilar.",
+                exe.display()
+            );
+        }
+        Ok(exe)
+    }
+
+    /// Lanza el detector con la fuente en `source_args` y publica lo que
+    /// diga. `id` es la clave del proceso (el id de la cámara, o
+    /// `OVERVIEW_SLUG`).
+    async fn spawn(&self, id: &str, slug: &str, source_args: Vec<String>) -> Result<()> {
+        let id = id.to_string();
         // El modelo viaja con la app (bundle.resources). Sin --model el
         // tracker intenta bajarlo de internet a su carpeta de trabajo.
         let model = self
@@ -140,34 +227,10 @@ impl TrackerManager {
             );
         }
         let model = model.to_string_lossy().into_owned();
-        // Una app abierta desde Finder trabaja en "/", donde no se puede
-        // escribir; cualquier archivo que cree el tracker cae en app data.
-        let work_dir = self
-            .app
-            .path()
-            .app_data_dir()
-            .context("No se pudo obtener app data dir")?;
-
-        // El detector es una carpeta (PyInstaller --onedir) que viaja como
-        // recurso de la app, no un sidecar de un solo archivo: así arranca en
-        // segundos en vez de desempaquetar ~220 MB cada vez.
-        let exe = self
-            .app
-            .path()
-            .resolve(TRACKER_EXE, BaseDirectory::Resource)
-            .context("No se pudo ubicar la carpeta de recursos de la app")?;
-        if !exe.exists() {
-            anyhow::bail!(
-                "Falta el detector en {}. Corre src-tauri/sidecar/tracker/build.sh (build.ps1 en Windows) y vuelve a compilar.",
-                exe.display()
-            );
-        }
-        let cmd = self
-            .app
-            .shell()
-            .command(exe)
-            .current_dir(work_dir)
-            .args(["--slug", &camera.slug, "--rtsp", &rtsp_url, "--model", &model]);
+        let mut args = vec!["--slug".to_string(), slug.to_string()];
+        args.extend(source_args);
+        args.extend(["--model".to_string(), model]);
+        let cmd = self.app.shell().command(self.exe()?).current_dir(self.work_dir()?).args(args);
 
         // Tauri 2: spawn() devuelve (Receiver<CommandEvent>, CommandChild),
         // ya line-buffered por default. No necesitamos tocar Stdio.
@@ -184,7 +247,7 @@ impl TrackerManager {
         let bus = self.inner.lock().bus.clone();
         let app = self.app.clone();
         let db = self.db.clone();
-        let slug = camera.slug.clone();
+        let slug = slug.to_string();
 
         tokio::spawn(async move {
             // AutoTracker recibe todos los cuadros; la interfaz, a lo sumo
@@ -225,24 +288,28 @@ impl TrackerManager {
                                     *message = redact_rtsp_credentials(message);
                                     reported_error = true;
                                 }
+                                // La cámara fija no va al historial: ahí está
+                                // lo que vio cada cámara.
                                 if let TrackerMessage::Detection {
                                     camera_slug, label, score, x, y, w, h,
                                 } = &msg
                                 {
-                                    let _ = db.record_detection(DetectionEvent {
-                                        id: String::new(),
-                                        camera_slug: camera_slug.clone(),
-                                        label: label.clone(),
-                                        start_time: chrono::Utc::now(),
-                                        end_time: None,
-                                        top_score: *score,
-                                        bbox_x: *x,
-                                        bbox_y: *y,
-                                        bbox_w: *w,
-                                        bbox_h: *h,
-                                        snapshot_path: None,
-                                        clip_path: None,
-                                    }, chrono::Duration::seconds(VISIT_GAP_SECS));
+                                    if camera_slug != OVERVIEW_SLUG {
+                                        let _ = db.record_detection(DetectionEvent {
+                                            id: String::new(),
+                                            camera_slug: camera_slug.clone(),
+                                            label: label.clone(),
+                                            start_time: chrono::Utc::now(),
+                                            end_time: None,
+                                            top_score: *score,
+                                            bbox_x: *x,
+                                            bbox_y: *y,
+                                            bbox_w: *w,
+                                            bbox_h: *h,
+                                            snapshot_path: None,
+                                            clip_path: None,
+                                        }, chrono::Duration::seconds(VISIT_GAP_SECS));
+                                    }
                                 }
                                 publish(msg);
                             }

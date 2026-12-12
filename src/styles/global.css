@@ -1049,3 +1049,49 @@ kbd {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Cámara fija (opcional): vista general con sus cajas, en Cámaras y en la
+   página de cada cámara. */
+.overview-source { display: flex; gap: var(--s2); }
+.overview-source > select,
+.overview-source > input { flex: 1; min-width: 0; }
+.overview-status { display: flex; flex-direction: column; gap: var(--s2); }
+.overview-status__preview {
+  width: min(100%, 360px);
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+}
+.overview-panel { gap: var(--s2); }
+.overview-view {
+  position: relative;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--bg);
+  line-height: 0;
+}
+.overview-view img { display: block; width: 100%; height: auto; user-select: none; }
+.overview-box {
+  position: absolute;
+  padding: 0;
+  margin: 0;
+  border: 2px solid rgba(var(--box), 0.75);
+  background: rgba(var(--box), 0.05);
+  border-radius: 2px;
+  cursor: pointer;
+}
+.overview-box:hover,
+.overview-box:focus-visible { border-color: rgb(var(--box)); background: rgba(var(--box), 0.2); outline: none; }
+.overview-box:disabled { cursor: default; }
+.overview-box--followed { border-color: var(--follow); }
+.overview-box--selected { border-color: var(--brand); background: rgba(var(--brand-rgb), 0.25); }
+.overview-calibrate { display: flex; flex-direction: column; gap: var(--s2); }
+.overview-steps { margin: 0; padding-left: 18px; color: var(--text-2); font-size: var(--fs-sm); line-height: 1.45; }
+.overview-points { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.overview-points li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  font-size: var(--fs-sm);
+}
+.overview-points__off { color: var(--warn); }

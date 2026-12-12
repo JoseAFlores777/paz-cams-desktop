@@ -7,6 +7,8 @@ import type {
   FollowGuide,
   FollowState,
   ImportResult,
+  OverviewCamera,
+  OverviewCalibration,
   PtzDirection,
   RestorePoint,
   StartupNotice,
@@ -98,6 +100,36 @@ export const api = {
     invoke<void>("release_target", { cameraId: camera_id }),
   getFollowState: (camera_id: string) =>
     invoke<FollowState>("get_follow_state", { cameraId: camera_id }),
+
+  // Cámara fija (opcional)
+  getOverview: () => invoke<OverviewCamera | null>("get_overview"),
+  setOverview: (overview: OverviewCamera) =>
+    invoke<void>("set_overview", { overview }),
+  listNdiSources: (ip: string | null) =>
+    invoke<string[]>("list_ndi_sources", { ip }),
+  overviewCalibration: (camera_id: string) =>
+    invoke<OverviewCalibration>("overview_calibration", { cameraId: camera_id }),
+  addOverviewPoint: (camera_id: string, overview_id: number) =>
+    invoke<OverviewCalibration>("add_overview_point", {
+      cameraId: camera_id,
+      overviewId: overview_id,
+    }),
+  deleteOverviewPoint: (camera_id: string, id: string) =>
+    invoke<OverviewCalibration>("delete_overview_point", { cameraId: camera_id, id }),
+  clearOverviewPoints: (camera_id: string) =>
+    invoke<OverviewCalibration>("clear_overview_points", { cameraId: camera_id }),
+  aimAtOverview: (
+    camera_id: string,
+    overview_id: number,
+    lost_preset: number | null,
+    guide: FollowGuide,
+  ) =>
+    invoke<void>("aim_at_overview", {
+      cameraId: camera_id,
+      overviewId: overview_id,
+      lostPreset: lost_preset,
+      guide,
+    }),
 
   // Events
   listEvents: (

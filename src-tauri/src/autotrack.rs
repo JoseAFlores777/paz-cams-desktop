@@ -27,11 +27,12 @@
 //! `AutoTracker` la conecta con los mensajes del tracker y con VISCA.
 
 use crate::db::Camera;
+use crate::overview::{self, Calibration, Link, OVERVIEW_SLUG};
 use crate::tracker::{TrackObject, TrackerMessage};
 use crate::visca::{
-    pan_tilt, pan_tilt_stop, parse_zoom_position, preset_speed, recall_preset, zoom_inquiry,
-    zoom_stop, zoom_tele_speed, zoom_wide_speed, PtzDirection, PRESET_SPEED_GENTLE,
-    ZOOM_SPEED_GENTLE,
+    pan_tilt, pan_tilt_absolute, pan_tilt_inquiry, pan_tilt_stop, parse_pan_tilt_position,
+    parse_zoom_position, preset_speed, recall_preset, zoom_inquiry, zoom_stop, zoom_tele_speed,
+    zoom_wide_speed, PtzDirection, PRESET_SPEED_GENTLE, ZOOM_SPEED_GENTLE,
 };
 use crate::visca_client;
 use serde::{Deserialize, Serialize};
@@ -340,6 +341,48 @@ const ZOOM_POLL_EVERY: Duration = Duration::from_millis(500);
 const ZOOM_POLL_ZOOMING: Duration = Duration::from_millis(200);
 const ZOOM_REPLY_TIMEOUT: Duration = Duration::from_millis(300);
 
+// La cámara fija (ver `overview.rs`). Nada de esto actúa sin ella o sin
+// calibrar la PTZ.
+
+/// Para reconocerla en la vista general, ella tiene que estar a menos de
+/// esto del centro del cuadro guía (el punto de mira, en fracciones del
+/// cuadro): la calibración dice dónde queda centrada.
+const CENTERED_LINK: (f32, f32) = (0.08, 0.12);
+/// Cada cuánto se le pregunta a la PTZ su posición, y cuánto vale la
+/// respuesta.
+const POSITION_POLL_EVERY: Duration = Duration::from_millis(300);
+const POSITION_REPLY_TIMEOUT: Duration = Duration::from_millis(300);
+const POSITION_FRESH: Duration = Duration::from_millis(700);
+/// La respuesta de la posición tiene que ser de por lo menos esto después
+/// de que la cámara paró (tarda en frenar y en contestar).
+const POSITION_AFTER_STOP: Duration = Duration::from_millis(300);
+/// Lo de la vista general vale si es de hace menos de esto.
+const OVERVIEW_FRESH: Duration = Duration::from_millis(700);
+/// Si la PTZ deja de verla, se va adonde la ve la cámara fija cuando,
+/// según la calibración, ella quedó fuera del cuadro (a más de
+/// `GUIDE_OUT_OF_FRAME` del centro) y ya pasó `GUIDE_AFTER`; si según la
+/// calibración está en el cuadro (y el detector no la ve: tapada, borrosa),
+/// después de `GUIDE_BLIND_AFTER`. Antes, el seguimiento la busca solo, como
+/// siempre: casi siempre la encuentra enseguida.
+const GUIDE_OUT_OF_FRAME: f32 = 0.45;
+const GUIDE_AFTER: Duration = Duration::from_millis(800);
+const GUIDE_BLIND_AFTER: Duration = Duration::from_secs(2);
+/// Mientras va, si ella camina, se le manda la posición nueva como mucho
+/// cada `GUIDE_RESEND` y si cambió más de `GUIDE_MOVED` del cuadro.
+const GUIDE_RESEND: Duration = Duration::from_millis(600);
+const GUIDE_MOVED: f32 = 0.1;
+/// Velocidad para ir a la posición (pan, tilt): rápido pero no de golpe,
+/// la cámara quizá está al aire.
+const GUIDE_SPEED: (u8, u8) = (12, 10);
+/// Llegó si la posición quedó a menos de esto (unidades) de la pedida, o si
+/// dejó de cambiar; sin respuestas de posición, se supone que llegó a los
+/// `GUIDE_ASSUME_ARRIVED`.
+const ARRIVED_UNITS: i32 = 16;
+const GUIDE_ASSUME_ARRIVED: Duration = Duration::from_secs(3);
+/// Al tocar a alguien en la vista general: si al llegar no se ve a nadie al
+/// centro en este tiempo, se deja.
+const AIM_GIVE_UP: Duration = Duration::from_secs(8);
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct BBox {
     x: f32,
@@ -496,6 +539,10 @@ pub struct Follow {
     zoom_opened: bool,
     /// El zoom que se está moviendo ahora, si alguno.
     zoom_goal: Option<ZoomGoal>,
+    /// La cámara fija la ve y la PTZ va (o ya llegó, `true`) adonde está:
+    /// mientras tanto el seguimiento no mueve la cámara, no se rinde, y al
+    /// llegar acepta a quien quede al centro (ver `overview.rs`).
+    guided: Option<bool>,
 }
 
 /// Alguien visto mientras se la espera.
@@ -754,6 +801,7 @@ impl Follow {
             zoom_before: None,
             zoom_opened: false,
             zoom_goal: None,
+            guided: None,
         })
     }
 
@@ -874,8 +922,66 @@ impl Follow {
         matches!(self.sent, Sent::Moving(_))
     }
 
+    /// La cámara fija la ve y la PTZ va hacia ella (`Some(false)`) o ya
+    /// llegó (`Some(true)`); `None` si la cámara fija tampoco la ve. Quien
+    /// la llame ya mandó la cámara a esa posición.
+    pub fn set_guided(&mut self, guided: Option<bool>, now: Instant) {
+        if guided.is_some() && self.guided.is_none() {
+            log::info!("#{} no se ve, pero la cámara fija sí: se va hacia ella", self.target_id);
+            // La orden de ir a la posición reemplaza a cualquier movimiento
+            // del seguimiento (y a la búsqueda hacia donde salió).
+            self.mark_sent(Sent::Stopped, now);
+            self.search = Search::Over;
+        } else if guided.is_none() && self.guided.is_some() {
+            log::info!("La cámara fija tampoco ve a #{}", self.target_id);
+        }
+        self.guided = guided;
+    }
+
+    pub fn is_guided(&self) -> bool {
+        self.guided.is_some()
+    }
+
+    /// Cuánto hace que no se la ve.
+    pub fn unseen_for(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.last_seen)
+    }
+
+    /// Fracción del cuadro (ancho, alto) que se corre la imagen por cada
+    /// unidad de pan y de tilt con el zoom de ahora.
+    pub fn turn_scale(&self) -> (f32, f32) {
+        self.image_per_unit()
+    }
+
+    /// Desde cuándo la cámara está quieta con ella cerca del centro del
+    /// cuadro guía (en el último cuadro, recién visto): así la posición de
+    /// la cámara apunta a ella. `None` si no.
+    pub fn centered_since(&self, now: Instant) -> Option<Instant> {
+        if self.phase != Phase::Following || self.is_moving() || now.duration_since(self.last_seen) > STALE_FRAMES {
+            return None;
+        }
+        let (ex, ey) = self.frame_error();
+        if ex.abs() > CENTERED_LINK.0 || ey.abs() > CENTERED_LINK.1 {
+            return None;
+        }
+        Some(self.last_sent_at.unwrap_or(self.id_since))
+    }
+
     /// Un cuadro nuevo del detector.
     pub fn on_frame(&mut self, objects: &[TrackObject], now: Instant) -> Step {
+        if self.guided.is_some() {
+            // Volvió a verse con su número; o, ya en la posición que dio la
+            // cámara fija, quien quede al centro.
+            let back = objects.iter().find(|o| o.id == self.target_id);
+            let found = back.or_else(|| if self.guided == Some(true) { self.guided_candidate(objects) } else { None });
+            if let Some(o) = found {
+                log::info!("Con la cámara fija se volvió a ver a #{} (ahora #{})", self.target_id, o.id);
+                let mut step = Step::default();
+                self.reattach(o, objects, now, &mut step);
+                self.zoom_step(now, &mut step);
+                return step;
+            }
+        }
         if self.phase == Phase::Waiting {
             let mut step = self.wait(objects, now);
             self.zoom_step(now, &mut step);
@@ -967,6 +1073,14 @@ impl Follow {
 
     /// No se ve a la persona en este cuadro (`frames`) o no llegan cuadros.
     fn on_missing(&mut self, now: Instant, frames: bool, step: &mut Step) {
+        // Va adonde la ve la cámara fija: ni se detiene ni se rinde.
+        if self.guided.is_some() {
+            if self.phase == Phase::Following {
+                self.phase = Phase::Searching;
+                step.change = Some(Change::Searching);
+            }
+            return;
+        }
         let gone = now.duration_since(self.last_seen);
         if gone >= LOST_AFTER {
             if self.is_moving() {
@@ -1069,22 +1183,32 @@ impl Follow {
         };
 
         log::info!("Volvió a verse como #{} (ropa {how_like:.2}): se la sigue de nuevo", o.id);
+        self.reattach(o, objects, now, &mut step);
+        step
+    }
+
+    /// Se la vuelve a seguir con el número de `o` tras perderla (la cámara
+    /// pudo moverse mucho: lo de antes no sirve para saber hacia dónde
+    /// camina).
+    fn reattach(&mut self, o: &TrackObject, objects: &[TrackObject], now: Instant, step: &mut Step) {
         self.target_id = o.id;
         self.id_since = now;
         self.last_box = BBox::of(o);
         self.last_seen = now;
         self.phase = Phase::Following;
         self.search = Search::No;
+        self.guided = None;
         self.samples.clear();
         self.velocity_before = None;
         self.pace_before = None;
         self.switch_to = None;
         self.waiting.clear();
+        self.others.remove(&o.id);
         self.note_others(objects, o, now);
         self.add_sample(now);
-        // Si la cámara todavía iba al plano seguro, se detiene ahí, y se
-        // espera a que el video la muestre quieta antes de moverla; después
-        // la deja justo al centro.
+        // Si la cámara todavía iba al plano seguro (o a donde la veía la
+        // cámara fija), se detiene ahí, y se espera a que el video la
+        // muestre quieta antes de moverla; después la deja justo al centro.
         step.commands.push(Command::Stop);
         self.mark_sent(Sent::Stopped, now);
         self.axis_stopped_at = [Some(now); 2];
@@ -1096,7 +1220,19 @@ impl Follow {
             step.commands.push(Command::ZoomStop);
         }
         step.change = Some(Change::Reattached { new_id: o.id });
-        step
+    }
+
+    /// Ya en la posición que dio la cámara fija: quien quede cerca del
+    /// centro del cuadro guía, si puede ser ella.
+    fn guided_candidate<'a>(&self, objects: &'a [TrackObject]) -> Option<&'a TrackObject> {
+        let model = Some(&self.look).filter(|l| l.ready());
+        overview::pick_near(objects, &self.label, self.guide.center(), |o| {
+            !self.others.contains(&o.id)
+                && match (model, o.look.as_deref()) {
+                    (Some(m), Some(l)) => m.like(l) >= LOOK_DIFFERENT,
+                    _ => true,
+                }
+        })
     }
 
     /// Una vez por segundo, en el log de depuración, cuánto se parece a ella
@@ -2083,6 +2219,14 @@ fn speed_for(units: f32, max: u8) -> u8 {
 
 /// Anchos de cuadro por unidad de pan con este zoom (sin margen),
 /// interpolando la tabla en escala logarítmica.
+/// Fracción del cuadro (ancho, alto) por unidad de pan y de tilt con este
+/// zoom, con el margen de calibración: lo que usa la calibración con la
+/// cámara fija para decir sus errores en palabras del cuadro.
+pub fn frame_per_unit(zoom: Option<u16>) -> (f32, f32) {
+    let k = CALIBRATION_MARGIN * image_per_unit(zoom.unwrap_or(FALLBACK_ZOOM));
+    (k, k * TILT_IMAGE_RATIO)
+}
+
 fn image_per_unit(zoom: u16) -> f32 {
     let t = &ZOOM_IMAGE_PER_UNIT;
     if zoom <= t[0].0 {
@@ -2134,19 +2278,33 @@ fn axes(d: PtzDirection) -> (bool, bool) {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct FollowState {
     pub camera_slug: String,
-    /// "following", "searching", "waiting" (se perdió y se la espera) o
-    /// "idle".
+    /// "following", "searching", "waiting" (se perdió y se la espera),
+    /// "aiming" (va hacia quien se tocó en la vista general) o "idle".
     pub state: &'static str,
     pub target_id: Option<u32>,
     /// Por qué se dejó de seguir, cuando `state` es "idle".
     pub reason: Option<String>,
+    /// Si la PTZ va adonde la ve la cámara fija.
+    pub guided: bool,
+    /// Su número en la vista general, si se sabe.
+    pub overview_id: Option<u32>,
 }
 
 impl FollowState {
     fn idle(slug: &str, reason: Option<String>) -> Self {
-        Self { camera_slug: slug.to_string(), state: "idle", target_id: None, reason }
+        Self {
+            camera_slug: slug.to_string(),
+            state: "idle",
+            target_id: None,
+            reason,
+            guided: false,
+            overview_id: None,
+        }
     }
 }
+
+/// Dónde está la PTZ según ella misma, y cuándo contestó.
+type Position = ((i16, i16), Instant);
 
 struct Slot {
     ip: String,
@@ -2154,6 +2312,71 @@ struct Slot {
     follow: Follow,
     last_frame: Instant,
     zoom_asked: Instant,
+    position: Option<Position>,
+    position_asked: Instant,
+    /// Quién es ella en la vista general.
+    link: Link,
+    /// La última posición que se mandó yendo hacia ella con la cámara fija.
+    guide_sent: Option<((i16, i16), Instant)>,
+}
+
+/// La PTZ va hacia quien el operador tocó en la vista general.
+struct Aim {
+    ip: String,
+    port: u16,
+    overview_id: u32,
+    lost_preset: Option<u8>,
+    guide: Guide,
+    sent: ((i16, i16), Instant),
+    since: Instant,
+    position: Option<Position>,
+    position_asked: Instant,
+}
+
+/// La cámara fija: si está activa, lo último que vio y la calibración de
+/// cada PTZ (por slug).
+#[derive(Default)]
+struct OverviewState {
+    enabled: bool,
+    seen: Option<(Instant, Vec<TrackObject>)>,
+    calibrations: HashMap<String, Calibration>,
+}
+
+impl OverviewState {
+    /// La calibración de esta PTZ, si la cámara fija está activa.
+    fn calibration(&self, slug: &str) -> Option<&Calibration> {
+        self.calibrations.get(slug).filter(|_| self.enabled)
+    }
+
+    /// Lo que ve ahora, si es reciente.
+    fn objects(&self, now: Instant) -> Option<&[TrackObject]> {
+        self.seen
+            .as_ref()
+            .filter(|(at, _)| now.duration_since(*at) <= OVERVIEW_FRESH)
+            .map(|(_, o)| o.as_slice())
+    }
+
+    /// Adónde apuntar la PTZ `slug` para ver a `id` de la vista general.
+    fn aim_at(&self, slug: &str, id: u32, now: Instant) -> Option<(i16, i16)> {
+        let cal = self.calibration(slug)?;
+        let o = self.objects(now)?.iter().find(|o| o.id == id)?;
+        let (x, y) = overview::ground(o);
+        Some(cal.aim(x, y))
+    }
+}
+
+/// Si la cámara llegó a `target`: la posición quedó cerca, o dejó de
+/// cambiar (entre la respuesta anterior y esta), o, sin respuestas, ya pasó
+/// un rato.
+fn arrived(target: (i16, i16), sent_at: Instant, position: Option<Position>, before: Option<Position>, now: Instant) -> bool {
+    let close = |p: (i16, i16)| {
+        (i32::from(p.0) - i32::from(target.0)).abs() <= ARRIVED_UNITS
+            && (i32::from(p.1) - i32::from(target.1)).abs() <= ARRIVED_UNITS
+    };
+    match position.filter(|(_, at)| *at > sent_at + POSITION_AFTER_STOP) {
+        Some((p, _)) => close(p) || before.is_some_and(|(b, at)| at > sent_at + POSITION_AFTER_STOP && b == p),
+        None => now.duration_since(sent_at) >= GUIDE_ASSUME_ARRIVED,
+    }
 }
 
 #[derive(Default)]
@@ -2163,6 +2386,9 @@ struct Inner {
     /// slug -> (cuándo, objetos del último cuadro), para poder empezar a
     /// seguir el número que el operador tocó.
     latest: HashMap<String, (Instant, Vec<TrackObject>)>,
+    overview: OverviewState,
+    /// slug -> la PTZ va hacia quien se tocó en la vista general.
+    aims: HashMap<String, Aim>,
 }
 
 #[derive(Clone)]
@@ -2181,16 +2407,30 @@ impl AutoTracker {
     /// Mensajes del detector.
     pub async fn handle(&self, msg: &TrackerMessage) {
         match msg {
+            TrackerMessage::Tracks { camera_slug, objects } if camera_slug == OVERVIEW_SLUG => {
+                let now = Instant::now();
+                let mut inner = self.inner.lock().await;
+                inner.overview.seen = Some((now, objects.clone()));
+                self.guide_all(&mut inner, now).await;
+            }
             TrackerMessage::Tracks { camera_slug, objects } => {
                 let now = Instant::now();
                 let mut inner = self.inner.lock().await;
                 inner.latest.insert(camera_slug.clone(), (now, objects.clone()));
+                if inner.aims.contains_key(camera_slug) {
+                    self.finish_aim(&mut inner, camera_slug, objects, now).await;
+                    return;
+                }
                 let Some(slot) = inner.follows.get_mut(camera_slug) else {
                     return;
                 };
                 slot.last_frame = now;
                 let step = slot.follow.on_frame(objects, now);
                 self.apply(&mut inner, camera_slug, step).await;
+                self.update_link(&mut inner, camera_slug, now);
+            }
+            TrackerMessage::Stopped { camera_slug } if camera_slug == OVERVIEW_SLUG => {
+                self.inner.lock().await.overview.seen = None;
             }
             TrackerMessage::Stopped { camera_slug } => {
                 let mut inner = self.inner.lock().await;
@@ -2209,15 +2449,258 @@ impl AutoTracker {
         let mut inner = self.inner.lock().await;
         let slugs: Vec<String> = inner.follows.keys().cloned().collect();
         for slug in slugs {
+            let calibrated = inner.overview.calibration(&slug).is_some();
             let Some(slot) = inner.follows.get_mut(&slug) else { continue };
             let every = if slot.follow.is_zooming() { ZOOM_POLL_ZOOMING } else { ZOOM_POLL_EVERY };
             if now.duration_since(slot.zoom_asked) >= every {
                 slot.zoom_asked = now;
                 self.ask_zoom(&slug, &slot.ip, slot.port);
             }
+            if calibrated && now.duration_since(slot.position_asked) >= POSITION_POLL_EVERY {
+                slot.position_asked = now;
+                self.ask_position(&slug, &slot.ip, slot.port);
+            }
             let step = slot.follow.on_tick(slot.last_frame, now);
             self.apply(&mut inner, &slug, step).await;
         }
+        let aims: Vec<String> = inner.aims.keys().cloned().collect();
+        for slug in aims {
+            let Some(aim) = inner.aims.get_mut(&slug) else { continue };
+            if now.duration_since(aim.since) >= AIM_GIVE_UP {
+                let (ip, port) = (aim.ip.clone(), aim.port);
+                inner.aims.remove(&slug);
+                send(&ip, port, &pan_tilt_stop()).await;
+                let reason = "No se vio a nadie al centro después de apuntar".to_string();
+                log::info!("{reason} en {slug}");
+                let _ = self.app.emit("follow-state", FollowState::idle(&slug, Some(reason)));
+                continue;
+            }
+            if now.duration_since(aim.position_asked) >= POSITION_POLL_EVERY {
+                aim.position_asked = now;
+                self.ask_position(&slug, &aim.ip, aim.port);
+            }
+        }
+        self.guide_all(&mut inner, now).await;
+    }
+
+    /// Pregunta la posición de pan y tilt sin esperar (como `ask_zoom`).
+    fn ask_position(&self, slug: &str, ip: &str, port: u16) {
+        let (me, slug, ip) = (self.clone(), slug.to_string(), ip.to_string());
+        tauri::async_runtime::spawn(async move {
+            match visca_client::inquire(&ip, port, &pan_tilt_inquiry(), POSITION_REPLY_TIMEOUT).await {
+                Ok(reply) => match parse_pan_tilt_position(&reply) {
+                    Some(p) => {
+                        let mut inner = me.inner.lock().await;
+                        let at = Instant::now();
+                        if let Some(slot) = inner.follows.get_mut(&slug) {
+                            slot.position = Some((p, at));
+                        } else if let Some(aim) = inner.aims.get_mut(&slug) {
+                            aim.position = Some((p, at));
+                        }
+                    }
+                    None => log::debug!("Respuesta de posición rara de {}: {:02x?}", slug, reply),
+                },
+                Err(e) => log::debug!("Sin posición de {}: {:#}", slug, e),
+            }
+        });
+    }
+
+    /// Con la PTZ quieta y ella centrada, quién es ella en la vista general.
+    fn update_link(&self, inner: &mut Inner, slug: &str, now: Instant) {
+        let Inner { follows, overview, .. } = inner;
+        let (Some(slot), Some(cal), Some(objects)) =
+            (follows.get_mut(slug), overview.calibration(slug), overview.objects(now))
+        else {
+            return;
+        };
+        let Some(still) = slot.follow.centered_since(now) else { return };
+        let Some((position, at)) = slot.position else { return };
+        if at < still + POSITION_AFTER_STOP || now.duration_since(at) > POSITION_FRESH {
+            return;
+        }
+        let m = overview::who_is_there(cal, objects, position, slot.follow.turn_scale());
+        if slot.link.update(m) {
+            log::info!("En la vista general, #{} de {} es #{:?}", slot.follow.target_id(), slug, slot.link.id);
+            self.emit_state(inner, slug);
+        }
+    }
+
+    /// Para cada PTZ que la perdió: si la cámara fija la ve, ir hacia ella.
+    async fn guide_all(&self, inner: &mut Inner, now: Instant) {
+        let slugs: Vec<String> = inner.follows.keys().cloned().collect();
+        for slug in slugs {
+            self.guide(inner, &slug, now).await;
+        }
+        // Quien se tocó en la vista general camina: se le corrige la
+        // posición.
+        let aims: Vec<String> = inner.aims.keys().cloned().collect();
+        for slug in aims {
+            let Some(aim) = inner.aims.get(&slug) else { continue };
+            let Some(target) = inner.overview.aim_at(&slug, aim.overview_id, now) else { continue };
+            let (last, at) = aim.sent;
+            let k = CALIBRATION_MARGIN * image_per_unit(FALLBACK_ZOOM);
+            if moved_enough(last, target, (k, k * TILT_IMAGE_RATIO)) && now.duration_since(at) >= GUIDE_RESEND {
+                let (ip, port) = (aim.ip.clone(), aim.port);
+                send(&ip, port, &pan_tilt_absolute(GUIDE_SPEED.0, GUIDE_SPEED.1, target.0, target.1)).await;
+                if let Some(aim) = inner.aims.get_mut(&slug) {
+                    aim.sent = (target, now);
+                }
+            }
+        }
+    }
+
+    async fn guide(&self, inner: &mut Inner, slug: &str, now: Instant) {
+        let Some(slot) = inner.follows.get(slug) else { return };
+        let follow = &slot.follow;
+        let lost = follow.phase() != Phase::Following;
+        let target = slot.link.id.and_then(|id| inner.overview.aim_at(slug, id, now));
+        let guided = follow.is_guided();
+        let Some(target) = target.filter(|_| lost) else {
+            if guided {
+                if let Some(slot) = inner.follows.get_mut(slug) {
+                    slot.follow.set_guided(None, now);
+                    slot.guide_sent = None;
+                }
+                self.emit_state(inner, slug);
+            }
+            return;
+        };
+        let k = follow.turn_scale();
+        if !guided {
+            // Todavía no: el seguimiento la busca solo, salvo que la cámara
+            // fija diga que quedó fuera del cuadro (o hace rato que no se ve).
+            let unseen = follow.unseen_for(now);
+            let out_of_frame = slot.position.filter(|(_, at)| now.duration_since(*at) <= POSITION_FRESH).map(|(p, _)| {
+                let off = offset(p, target, k);
+                off.0 > GUIDE_OUT_OF_FRAME || off.1 > GUIDE_OUT_OF_FRAME
+            });
+            let go = match out_of_frame {
+                Some(true) => unseen >= GUIDE_AFTER,
+                _ => unseen >= GUIDE_BLIND_AFTER,
+            };
+            if !go {
+                return;
+            }
+        }
+        let resend = match slot.guide_sent {
+            None => true,
+            Some((last, at)) => moved_enough(last, target, k) && now.duration_since(at) >= GUIDE_RESEND,
+        };
+        let (ip, port) = (slot.ip.clone(), slot.port);
+        if resend {
+            log::debug!("{slug}: a la posición de la cámara fija {target:?}");
+            send(&ip, port, &pan_tilt_absolute(GUIDE_SPEED.0, GUIDE_SPEED.1, target.0, target.1)).await;
+        }
+        let Some(slot) = inner.follows.get_mut(slug) else { return };
+        if resend {
+            slot.guide_sent = Some((target, now));
+        }
+        let (sent, at) = slot.guide_sent.unwrap_or((target, now));
+        let there = !resend && arrived(sent, at, slot.position, None, now);
+        slot.follow.set_guided(Some(there), now);
+        if !guided {
+            self.emit_state(inner, slug);
+        }
+    }
+
+    /// Va hacia quien se tocó en la vista general: ya llegó, ¿quién quedó
+    /// al centro?
+    async fn finish_aim(&self, inner: &mut Inner, slug: &str, objects: &[TrackObject], now: Instant) {
+        let Some(aim) = inner.aims.get(slug) else { return };
+        let (target, at) = aim.sent;
+        if !arrived(target, at, aim.position, None, now) {
+            return;
+        }
+        let center = aim.guide.center();
+        let Some(o) = overview::pick_near(objects, "person", center, |_| true) else { return };
+        let aim = inner.aims.remove(slug).expect("está");
+        let Some(mut follow) = Follow::start(objects, o.id, aim.lost_preset, now) else { return };
+        follow.set_guide(aim.guide);
+        log::info!("Apuntando con la cámara fija: en {slug} se sigue a #{} (#{} en la vista general)", o.id, aim.overview_id);
+        self.ask_zoom(slug, &aim.ip, aim.port);
+        inner.follows.insert(
+            slug.to_string(),
+            Slot {
+                ip: aim.ip,
+                port: aim.port,
+                follow,
+                last_frame: now,
+                zoom_asked: now,
+                position: aim.position,
+                position_asked: aim.position_asked,
+                link: Link::to(aim.overview_id),
+                guide_sent: None,
+            },
+        );
+        self.emit_state(inner, slug);
+    }
+
+    /// Activa o apaga la cámara fija (sin ella, el seguimiento es el de
+    /// siempre).
+    pub async fn set_overview_enabled(&self, enabled: bool) {
+        let mut inner = self.inner.lock().await;
+        inner.overview.enabled = enabled;
+        if !enabled {
+            inner.overview.seen = None;
+        }
+    }
+
+    /// La calibración de una PTZ con la cámara fija (`None`: sin calibrar).
+    pub async fn set_calibration(&self, slug: &str, cal: Option<Calibration>) {
+        let mut inner = self.inner.lock().await;
+        match cal {
+            Some(c) => inner.overview.calibrations.insert(slug.to_string(), c),
+            None => inner.overview.calibrations.remove(slug),
+        };
+    }
+
+    /// Lo que ve ahora la cámara fija, si está activa.
+    pub async fn overview_objects(&self) -> Option<Vec<TrackObject>> {
+        let inner = self.inner.lock().await;
+        inner.overview.objects(Instant::now()).map(<[TrackObject]>::to_vec)
+    }
+
+    /// Lleva la PTZ hacia quien se tocó en la vista general (`overview_id`)
+    /// y, al llegar, sigue a quien quede al centro. Reemplaza a quien se
+    /// siguiera.
+    pub async fn aim(
+        &self,
+        camera: &Camera,
+        overview_id: u32,
+        lost_preset: Option<u8>,
+        guide: Guide,
+    ) -> Result<(), String> {
+        if !camera.ptz_enabled {
+            return Err("Esta cámara no tiene el PTZ habilitado.".into());
+        }
+        let now = Instant::now();
+        let mut inner = self.inner.lock().await;
+        if inner.overview.calibration(&camera.slug).is_none() {
+            return Err("Esta cámara no está calibrada con la cámara fija.".into());
+        }
+        let target = inner
+            .overview
+            .aim_at(&camera.slug, overview_id, now)
+            .ok_or_else(|| "La cámara fija ya no ve a esa persona.".to_string())?;
+        self.release_locked(&mut inner, &camera.slug, None).await;
+        send(&camera.ip_address, camera.visca_port, &pan_tilt_absolute(GUIDE_SPEED.0, GUIDE_SPEED.1, target.0, target.1)).await;
+        log::info!("{}: apuntando a #{} de la vista general, {target:?}", camera.slug, overview_id);
+        inner.aims.insert(
+            camera.slug.clone(),
+            Aim {
+                ip: camera.ip_address.clone(),
+                port: camera.visca_port,
+                overview_id,
+                lost_preset,
+                guide: guide.clamped(),
+                sent: (target, now),
+                since: now,
+                position: None,
+                position_asked: now,
+            },
+        );
+        self.emit_state(&inner, &camera.slug);
+        Ok(())
     }
 
     /// Pregunta el zoom sin esperar: la respuesta llega en otra tarea. Si la
@@ -2262,6 +2745,8 @@ impl AutoTracker {
         follow.set_guide(guide);
         log::info!("Siguiendo a #{} en {}", track_id, camera.slug);
         self.ask_zoom(&camera.slug, &camera.ip_address, camera.visca_port);
+        // Si iba hacia alguien de la vista general, ahora sigue a este.
+        inner.aims.remove(&camera.slug);
         inner.follows.insert(
             camera.slug.clone(),
             Slot {
@@ -2270,6 +2755,10 @@ impl AutoTracker {
                 follow,
                 last_frame: now,
                 zoom_asked: now,
+                position: None,
+                position_asked: now,
+                link: Link::default(),
+                guide_sent: None,
             },
         );
         self.emit_state(&inner, &camera.slug);
@@ -2319,10 +2808,17 @@ impl AutoTracker {
     }
 
     async fn release_locked(&self, inner: &mut Inner, slug: &str, reason: Option<String>) -> bool {
+        if let Some(aim) = inner.aims.remove(slug) {
+            send(&aim.ip, aim.port, &pan_tilt_stop()).await;
+            log::info!("Se dejó de apuntar en {} ({:?})", slug, reason);
+            let _ = self.app.emit("follow-state", FollowState::idle(slug, reason));
+            return true;
+        }
         let Some(slot) = inner.follows.remove(slug) else {
             return false;
         };
-        if slot.follow.is_moving() {
+        // Yendo adonde la veía la cámara fija, la cámara también se mueve.
+        if slot.follow.is_moving() || slot.follow.is_guided() {
             send(&slot.ip, slot.port, &pan_tilt_stop()).await;
         }
         if slot.follow.is_zooming() {
@@ -2384,6 +2880,16 @@ impl AutoTracker {
 }
 
 fn state_of(inner: &Inner, slug: &str) -> FollowState {
+    if let Some(aim) = inner.aims.get(slug) {
+        return FollowState {
+            camera_slug: slug.to_string(),
+            state: "aiming",
+            target_id: None,
+            reason: None,
+            guided: true,
+            overview_id: Some(aim.overview_id),
+        };
+    }
     match inner.follows.get(slug) {
         Some(slot) => FollowState {
             camera_slug: slug.to_string(),
@@ -2395,9 +2901,26 @@ fn state_of(inner: &Inner, slug: &str) -> FollowState {
             // Esperándola, su número de antes ya no es de nadie en pantalla.
             target_id: (slot.follow.phase() != Phase::Waiting).then(|| slot.follow.target_id()),
             reason: None,
+            guided: slot.follow.is_guided(),
+            overview_id: slot.link.id,
         },
         None => FollowState::idle(slug, None),
     }
+}
+
+/// Cuánto separa `a` de `b` en fracciones del cuadro (pan, tilt), con la
+/// escala `k` del zoom.
+fn offset(a: (i16, i16), b: (i16, i16), k: (f32, f32)) -> (f32, f32) {
+    (
+        (f32::from(a.0) - f32::from(b.0)).abs() * k.0,
+        (f32::from(a.1) - f32::from(b.1)).abs() * k.1,
+    )
+}
+
+/// Si la posición nueva se aleja de la mandada lo bastante para mandarla.
+fn moved_enough(last: (i16, i16), target: (i16, i16), k: (f32, f32)) -> bool {
+    let off = offset(last, target, k);
+    off.0 > GUIDE_MOVED || off.1 > GUIDE_MOVED
 }
 
 async fn send(ip: &str, port: u16, bytes: &[u8]) {
@@ -2860,6 +3383,119 @@ mod tests {
         let paso = f.on_frame(&[], ms(t0, 4100));
         assert_eq!(paso.commands, vec![Command::RecallPreset(3)]);
         assert_eq!(paso.change, Some(Change::Lost));
+    }
+
+    #[test]
+    fn si_la_camara_fija_la_ve_no_se_rinde_y_al_llegar_toma_a_quien_quedo_al_centro() {
+        let t0 = Instant::now();
+        // Otra persona (#2) se ve a la izquierda, junto con ella.
+        let otra = person(2, 0.1, 0.5);
+        let mut f = Follow::start(&[person(1, 0.9, 0.5), otra.clone()], 1, Some(3), t0).unwrap();
+        f.on_frame(&[person(1, 0.9, 0.5), otra.clone()], t0);
+        // Sale del cuadro.
+        f.on_frame(&[otra.clone()], ms(t0, 100));
+        f.on_frame(&[otra.clone()], ms(t0, 1000));
+        // La cámara fija la ve: la PTZ va hacia allá (la orden la manda
+        // AutoTracker). El seguimiento no mueve la cámara ni la detiene...
+        f.set_guided(Some(false), ms(t0, 1000));
+        assert!(f.is_guided() && !f.is_moving());
+        for t in [1100, 2000, 4100, 6000] {
+            let paso = f.on_frame(&[otra.clone()], ms(t0, t));
+            assert!(paso.commands.is_empty(), "{t} ms: {:?}", paso.commands);
+            assert!(f.on_tick(ms(t0, t), ms(t0, t + 50)).commands.is_empty());
+        }
+        // ...ni se rinde: no va al plano seguro aunque pasen los 4 s.
+        assert_eq!(f.phase(), Phase::Searching);
+        // Todavía yendo: alguien al centro no es ella (puede ser cualquiera
+        // por el camino).
+        let centro = person(5, 0.52, 0.5);
+        assert!(f.on_frame(&[centro.clone()], ms(t0, 6100)).change.is_none());
+        // Llegó: quien quedó al centro es ella.
+        f.set_guided(Some(true), ms(t0, 6200));
+        let paso = f.on_frame(&[centro.clone(), otra.clone()], ms(t0, 6233));
+        assert_eq!(paso.change, Some(Change::Reattached { new_id: 5 }));
+        assert_eq!(paso.commands, vec![Command::Stop]);
+        assert_eq!(f.target_id(), 5);
+        assert_eq!(f.phase(), Phase::Following);
+        assert!(!f.is_guided());
+        // Y la sigue como siempre (espera a que el video la muestre quieta).
+        assert!(f.on_frame(&[centro], ms(t0, 6266)).commands.is_empty());
+    }
+
+    #[test]
+    fn guiada_por_la_camara_fija_no_toma_a_alguien_de_otra_ropa_ni_a_uno_que_ya_se_vio() {
+        let t0 = Instant::now();
+        let roja = ropa(0);
+        let azul = ropa(12);
+        let mut f = Follow::start(&[vestida(1, 0.5, &roja)], 1, None, t0).unwrap();
+        for i in 0..40 {
+            f.on_frame(&[vestida(1, 0.5, &roja), vestida(2, 0.9, &azul)], ms(t0, 33 * i));
+        }
+        assert!(f.look.ready());
+        f.on_frame(&[], ms(t0, 2000));
+        f.set_guided(Some(true), ms(t0, 2500));
+        // Al centro alguien de azul: no es ella.
+        assert!(f.on_frame(&[vestida(7, 0.5, &azul)], ms(t0, 2600)).change.is_none());
+        // Al centro #2, que se vio junto a ella: tampoco.
+        assert!(f.on_frame(&[person(2, 0.5, 0.5)], ms(t0, 2700)).change.is_none());
+        // Al centro, de rojo: ella.
+        let paso = f.on_frame(&[vestida(8, 0.5, &roja)], ms(t0, 2800));
+        assert_eq!(paso.change, Some(Change::Reattached { new_id: 8 }));
+    }
+
+    #[test]
+    fn si_la_camara_fija_tambien_la_pierde_sigue_como_siempre() {
+        let t0 = Instant::now();
+        let mut f = Follow::start(&[person(1, 0.9, 0.5)], 1, Some(3), t0).unwrap();
+        f.on_frame(&[person(1, 0.9, 0.5)], t0);
+        f.on_frame(&[], ms(t0, 400));
+        f.set_guided(Some(false), ms(t0, 1000));
+        assert!(f.on_frame(&[], ms(t0, 5000)).commands.is_empty());
+        f.set_guided(None, ms(t0, 5000));
+        // Ya pasaron los 4 s sin verla: plano seguro.
+        let paso = f.on_frame(&[], ms(t0, 5033));
+        assert_eq!(paso.commands, vec![Command::RecallPreset(3)]);
+        assert_eq!(paso.change, Some(Change::Lost));
+    }
+
+    #[test]
+    fn la_posicion_de_la_camara_dice_cuando_llego() {
+        let t0 = Instant::now();
+        let target = (1000, -200);
+        // Sin respuestas de la cámara: se supone que llegó a los 3 s.
+        assert!(!arrived(target, t0, None, None, ms(t0, 1000)));
+        assert!(arrived(target, t0, None, None, ms(t0, 3000)));
+        // Una respuesta de antes de mandar (o de enseguida) no cuenta.
+        assert!(!arrived(target, t0, Some((target, ms(t0, 100))), None, ms(t0, 200)));
+        // Cerca: llegó.
+        assert!(arrived(target, t0, Some(((1010, -195), ms(t0, 900))), None, ms(t0, 900)));
+        // Lejos y todavía moviéndose: no.
+        let antes = Some(((500, -100), ms(t0, 600)));
+        assert!(!arrived(target, t0, Some(((700, -150), ms(t0, 900))), antes, ms(t0, 900)));
+        // Lejos pero quieta (la cámara no llega a esa posición): ya no se
+        // moverá más.
+        let quieta = Some(((700, -150), ms(t0, 600)));
+        assert!(arrived(target, t0, Some(((700, -150), ms(t0, 900))), quieta, ms(t0, 900)));
+    }
+
+    #[test]
+    fn sin_camara_fija_activa_no_hay_adonde_apuntar() {
+        let t0 = Instant::now();
+        let cal = Calibration::fit(&[
+            overview::Sample { x: 0.2, y: 0.6, pan: -1000, tilt: 0 },
+            overview::Sample { x: 0.8, y: 0.6, pan: 1000, tilt: 0 },
+            overview::Sample { x: 0.5, y: 0.9, pan: 0, tilt: -300 },
+        ])
+        .unwrap();
+        let mut ov = OverviewState::default();
+        ov.calibrations.insert("altar".into(), cal);
+        ov.seen = Some((t0, vec![person(4, 0.5, 0.5)]));
+        assert_eq!(ov.aim_at("altar", 4, t0), None, "apagada");
+        ov.enabled = true;
+        assert!(ov.aim_at("altar", 4, t0).is_some());
+        assert_eq!(ov.aim_at("coro", 4, t0), None, "sin calibrar");
+        assert_eq!(ov.aim_at("altar", 9, t0), None, "no la ve");
+        assert_eq!(ov.aim_at("altar", 4, ms(t0, 2000)), None, "lo que vio es viejo");
     }
 
     #[test]

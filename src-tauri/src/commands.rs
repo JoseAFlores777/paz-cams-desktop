@@ -3,12 +3,13 @@
 //! `await invoke('list_cameras')`
 
 use crate::autotrack::{AutoTracker, FollowState, Guide};
-use crate::db::{Backup, Camera, CameraPreset, DetectionEvent, ImportSummary};
+use crate::db::{Backup, Camera, CameraPreset, Db, DetectionEvent, ImportSummary, OverviewCamera, OverviewPoint};
+use crate::overview::{self, Calibration, CalibrationSummary, OVERVIEW_SLUG};
 use crate::discovery::{self, DiscoveredCamera};
 use crate::go2rtc::Go2rtcManager;
 use crate::tracker::TrackerManager;
 use crate::visca::{
-    own_tracking_off, pan_tilt, pan_tilt_home, pan_tilt_stop, preset_speed, recall_preset, set_preset,
+    own_tracking_off, pan_tilt, pan_tilt_inquiry, parse_pan_tilt_position, parse_zoom_position, pan_tilt_home, pan_tilt_stop, preset_speed, recall_preset, set_preset,
     zoom_inquiry, zoom_stop, zoom_tele, zoom_tele_speed, zoom_wide, zoom_wide_speed, PtzDirection,
     PRESET_SPEED_GENTLE, PRESET_SPEED_NORMAL, ZOOM_SPEED_GENTLE,
 };
@@ -80,6 +81,10 @@ pub fn get_camera(id: String, state: State<AppState>) -> Result<Option<Camera>, 
 
 #[tauri::command]
 pub fn create_camera(camera: Camera, state: State<AppState>) -> Result<Camera, String> {
+    // Ese nombre interno es de la cámara fija en los mensajes del detector.
+    if camera.slug == OVERVIEW_SLUG {
+        return Err("Ese nombre interno está reservado para la cámara fija.".into());
+    }
     state.db.create_camera(camera).map_err(err)
 }
 
@@ -385,6 +390,185 @@ pub async fn get_follow_state(
     Ok(auto.state(&cam.slug).await)
 }
 
+// ---------- Cámara fija (opcional) ----------
+
+/// Carga la cámara fija y las calibraciones: al abrir y al cargar una copia.
+/// Sin cámara fija (o apagada) el seguimiento queda como siempre.
+pub async fn apply_overview(db: &Db, tracker: &TrackerManager, auto: &AutoTracker) {
+    if let Ok(cams) = db.list_cameras() {
+        for cam in cams {
+            let points = db.list_overview_points(Some(&cam.id)).unwrap_or_default();
+            auto.set_calibration(&cam.slug, Calibration::fit(&overview::samples_of(&points)).ok()).await;
+        }
+    }
+    match db.get_overview().ok().flatten() {
+        Some(o) if o.enabled && !o.source.trim().is_empty() => {
+            auto.set_overview_enabled(true).await;
+            if let Err(e) = tracker.start_overview(&o).await {
+                log::warn!("No se pudo abrir la cámara fija: {:#}", e);
+            }
+        }
+        _ => {
+            auto.set_overview_enabled(false).await;
+            let _ = tracker.stop(OVERVIEW_SLUG).await;
+        }
+    }
+}
+
+#[tauri::command]
+pub fn get_overview(state: State<AppState>) -> Result<Option<OverviewCamera>, String> {
+    state.db.get_overview().map_err(err)
+}
+
+/// Guarda la cámara fija y la abre (o la cierra si quedó apagada).
+#[tauri::command]
+pub async fn set_overview(
+    overview: OverviewCamera,
+    state: State<'_, AppState>,
+    tracker: State<'_, TrackerManager>,
+    auto: State<'_, AutoTracker>,
+) -> Result<(), String> {
+    let mut o = overview;
+    o.source = o.source.trim().to_string();
+    o.ndi_ip = o.ndi_ip.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if o.source_kind != "ndi" && o.source_kind != "rtsp" {
+        return Err("Tipo de fuente desconocido.".into());
+    }
+    if o.enabled && o.source.is_empty() {
+        return Err(if o.source_kind == "ndi" {
+            "Elige la fuente NDI de la cámara fija.".into()
+        } else {
+            "Escribe la dirección de la cámara fija.".into()
+        });
+    }
+    state.db.set_overview(&o).map_err(err)?;
+    if o.enabled {
+        auto.set_overview_enabled(true).await;
+        tracker.start_overview(&o).await.map_err(err)
+    } else {
+        auto.set_overview_enabled(false).await;
+        tracker.stop(OVERVIEW_SLUG).await.map_err(err)
+    }
+}
+
+/// Las fuentes NDI de la red (y de `ip`, si se da).
+#[tauri::command]
+pub async fn list_ndi_sources(ip: Option<String>, tracker: State<'_, TrackerManager>) -> Result<Vec<String>, String> {
+    let ip = ip.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    tracker.list_ndi_sources(ip.as_deref()).await.map_err(|e| format!("{e:#}"))
+}
+
+/// La calibración de una PTZ con la cámara fija, para la interfaz.
+#[derive(Serialize)]
+pub struct OverviewCalibration {
+    pub points: Vec<OverviewPoint>,
+    pub summary: CalibrationSummary,
+}
+
+/// Lee los puntos, vuelve a calcular la calibración y se la pasa al
+/// seguimiento.
+async fn refit(db: &Db, auto: &AutoTracker, cam: &Camera) -> Result<OverviewCalibration, String> {
+    let points = db.list_overview_points(Some(&cam.id)).map_err(err)?;
+    let samples = overview::samples_of(&points);
+    let k: Vec<(f32, f32)> = points.iter().map(|p| crate::autotrack::frame_per_unit(p.zoom)).collect();
+    let summary = overview::summary(&samples, &k);
+    auto.set_calibration(&cam.slug, Calibration::fit(&samples).ok()).await;
+    Ok(OverviewCalibration { points, summary })
+}
+
+#[tauri::command]
+pub async fn overview_calibration(
+    camera_id: String,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<OverviewCalibration, String> {
+    let cam = find_camera(&state, &camera_id)?;
+    refit(&state.db, &auto, &cam).await
+}
+
+/// Guarda un punto de calibración: la PTZ tiene centrada a la persona
+/// `overview_id` de la vista general. Pregunta a la cámara dónde está.
+#[tauri::command]
+pub async fn add_overview_point(
+    camera_id: String,
+    overview_id: u32,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<OverviewCalibration, String> {
+    let cam = find_camera(&state, &camera_id)?;
+    let objects = auto
+        .overview_objects()
+        .await
+        .ok_or_else(|| "La cámara fija no está mandando imagen.".to_string())?;
+    let person = objects
+        .iter()
+        .find(|o| o.id == overview_id)
+        .ok_or_else(|| "La cámara fija ya no ve a esa persona. Tócala otra vez.".to_string())?;
+    let (x, y) = overview::ground(person);
+    let reply = visca_client::inquire(&cam.ip_address, cam.visca_port, &pan_tilt_inquiry(), Duration::from_millis(900))
+        .await
+        .map_err(|_| "La cámara no contesta. Revisa que esté encendida y conectada a la red.".to_string())?;
+    let (pan, tilt) = parse_pan_tilt_position(&reply)
+        .ok_or_else(|| "La cámara no dijo adónde apunta: puede que su modelo no lo permita.".to_string())?;
+    let zoom = match visca_client::inquire(&cam.ip_address, cam.visca_port, &zoom_inquiry(), Duration::from_millis(900)).await {
+        Ok(r) => parse_zoom_position(&r),
+        Err(_) => None,
+    };
+    state
+        .db
+        .add_overview_point(OverviewPoint {
+            id: String::new(),
+            camera_id: cam.id.clone(),
+            x,
+            y,
+            pan,
+            tilt,
+            zoom,
+            created_at: chrono::Utc::now(),
+        })
+        .map_err(err)?;
+    log::info!("{}: punto de calibración en ({x:.3}, {y:.3}) → pan {pan}, tilt {tilt}", cam.slug);
+    refit(&state.db, &auto, &cam).await
+}
+
+#[tauri::command]
+pub async fn delete_overview_point(
+    camera_id: String,
+    id: String,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<OverviewCalibration, String> {
+    let cam = find_camera(&state, &camera_id)?;
+    state.db.delete_overview_point(&id).map_err(err)?;
+    refit(&state.db, &auto, &cam).await
+}
+
+#[tauri::command]
+pub async fn clear_overview_points(
+    camera_id: String,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<OverviewCalibration, String> {
+    let cam = find_camera(&state, &camera_id)?;
+    state.db.clear_overview_points(&cam.id).map_err(err)?;
+    refit(&state.db, &auto, &cam).await
+}
+
+/// Lleva la PTZ hacia quien se tocó en la vista general y, al llegar, sigue
+/// a quien quede al centro del cuadro guía.
+#[tauri::command]
+pub async fn aim_at_overview(
+    camera_id: String,
+    overview_id: u32,
+    lost_preset: Option<u8>,
+    guide: Option<Guide>,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<(), String> {
+    let cam = find_camera(&state, &camera_id)?;
+    auto.aim(&cam, overview_id, lost_preset, guide.unwrap_or_default()).await
+}
+
 // ---------- Streams ----------
 
 /// Cierra y vuelve a lanzar go2rtc, para cuando se traba el video. Los
@@ -481,6 +665,8 @@ pub async fn import_backup(
     app: AppHandle,
     state: State<'_, AppState>,
     go2rtc: State<'_, Go2rtcManager>,
+    tracker: State<'_, TrackerManager>,
+    auto: State<'_, AutoTracker>,
 ) -> Result<Option<ImportResult>, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
@@ -504,6 +690,7 @@ pub async fn import_backup(
     if let Err(e) = go2rtc.reload(&cams).await {
         log::warn!("No se pudo recargar el video tras la copia: {:#}", e);
     }
+    apply_overview(&state.db, &tracker, &auto).await;
     Ok(Some(ImportResult { summary, settings: backup.settings }))
 }
 

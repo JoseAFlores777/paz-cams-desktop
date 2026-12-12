@@ -95,6 +95,7 @@ Después la abres con el ícono del escritorio o desde el menú Inicio (escribe 
    - **Seguir a una persona**: haz clic en **Detectar personas**, espera a que diga *Detector listo* y toca el recuadro de la persona. Para dejar de seguir: **Soltar** o la tecla **Esc**.
      La primera vez el detector tarda unos 30 segundos en arrancar; después, unos pocos segundos.
 4. El botón **?** en la página de una cámara muestra todos los atajos de teclado.
+5. **Cámara fija (opcional)**: si tienes una cámara que ve todo el lugar (por NDI o RTSP), en **Cámaras → Cámara fija** puedes conectarla y después calibrar cada cámara desde su página. Así, si una cámara pierde a quien sigue, sabe adónde ir a buscarla. Sin cámara fija todo funciona igual. Los pasos están en el README, «Cámara fija».
 
 ### Pasar la configuración a otra computadora
 

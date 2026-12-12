@@ -13,23 +13,30 @@ de la propia cámara). Emite mensajes JSON por stdout, una línea por mensaje:
    "x":0.12,"y":0.30,"w":0.18,"h":0.52}
   {"type":"error","camera_slug":"...","message":"..."}
   {"type":"stopped","camera_slug":"..."}
+  {"type":"snapshot","camera_slug":"...","jpeg":"data:image/jpeg;base64,..."}
+  {"type":"ndi_sources","names":["EQUIPO (Cámara)", ...]}
 
 "tracks" sale en cada cuadro analizado, aunque venga vacío: así Rust sabe
 cuándo dejó de ver a quien sigue. "look" son los colores de la ropa (ver
 `look_of`): BoT-SORT numera solo por posición, y cuando dos personas se
 cruzan a veces les cambia el número; con "look" Rust reconoce a quien sigue.
 "detection" sale una vez por etiqueta cada pocos segundos y alimenta el
-historial de eventos. Rust decide a quién seguir y mueve la cámara
+historial de eventos. "snapshot" (con --snapshot-every) es una foto chica del
+cuadro: la cámara fija (vista general) puede llegar por NDI, que la interfaz
+no sabe mostrar, así que se ve con estas fotos. Rust decide a quién seguir y mueve la cámara
 (autotrack.rs).
 
 Uso:
   tracker --slug optica_entrada --rtsp rtsp://... --model /ruta/yolov8n.pt
+  tracker --slug vista-general --ndi "EQUIPO (Cámara)" --snapshot-every 0.5 --model ...
+  tracker --list-ndi                         # las fuentes NDI de la red, y sale
   tracker --check --model /ruta/yolov8n.pt   # prueba el empaquetado, sin cámara
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import multiprocessing
 import os
@@ -165,6 +172,150 @@ class LatestFrame:
             return self._frame, self._seq
 
 
+# NDI: cuánto esperar a que aparezca la fuente en la red antes de avisar, y
+# sin cuadros nuevos cuánto antes de reconectar.
+NDI_FIND_SEC = 10.0
+NDI_STALL_SEC = 5.0
+# Cuánto buscar fuentes con --list-ndi.
+NDI_LIST_SEC = 3.0
+# Las fotos de --snapshot-every: ancho en píxeles y calidad JPEG.
+SNAPSHOT_WIDTH = 480
+SNAPSHOT_QUALITY = 70
+
+
+def frame_from_bgrx(buf, width: int, height: int, stride: int):
+    """Un cuadro BGR de OpenCV a partir de lo que entrega NDI en BGRX: 4 bytes
+    por píxel y `stride` bytes por fila (puede haber relleno al final)."""
+    rows = np.frombuffer(buf, dtype=np.uint8)[: height * stride].reshape(height, stride)
+    return np.ascontiguousarray(rows[:, : width * 4].reshape(height, width, 4)[:, :, :3])
+
+
+def snapshot_data_url(frame, width: int = SNAPSHOT_WIDTH, quality: int = SNAPSHOT_QUALITY) -> Optional[str]:
+    """El cuadro achicado a `width` de ancho, como JPEG en una data URL."""
+    h, w = frame.shape[:2]
+    if w == 0 or h == 0:
+        return None
+    if w > width:
+        frame = cv2.resize(frame, (width, max(1, round(h * width / w))), interpolation=cv2.INTER_AREA)
+    ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        return None
+    return "data:image/jpeg;base64," + base64.b64encode(jpg.tobytes()).decode("ascii")
+
+
+def import_ndi():
+    """cyndilib (trae la biblioteca de NDI). Importarlo cuesta: solo cuando
+    hace falta. Lanza ImportError con un mensaje para el operador."""
+    try:
+        import cyndilib  # type: ignore  # noqa: F401
+        from cyndilib.finder import Finder  # type: ignore
+        from cyndilib.receiver import Receiver  # type: ignore
+        from cyndilib.video_frame import VideoFrameSync  # type: ignore
+        from cyndilib.wrapper.ndi_recv import RecvBandwidth, RecvColorFormat  # type: ignore
+    except Exception as e:  # ImportError, o la biblioteca nativa no carga
+        raise ImportError(f"No se puede recibir NDI en este equipo ({e}). Usa la dirección RTSP de la cámara.") from e
+    return Finder, Receiver, VideoFrameSync, RecvBandwidth, RecvColorFormat
+
+
+def ndi_finder(Finder, extra_ips: str = ""):  # type: ignore[no-untyped-def]
+    """Busca fuentes en la red (mDNS) y, si se dan, en esas IP (separadas por
+    coma): sirve cuando la cámara está en otra subred o la red no deja pasar
+    mDNS."""
+    if extra_ips:
+        return Finder(show_local_sources=True, extra_ips=extra_ips)
+    return Finder()
+
+
+def list_ndi_sources(wait: float = NDI_LIST_SEC, extra_ips: str = "") -> list:
+    Finder, *_ = import_ndi()
+    finder = ndi_finder(Finder, extra_ips)
+    finder.open()
+    try:
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            finder.wait_for_sources(timeout=0.5)
+            finder.update_sources()
+        return sorted(finder.get_source_names())
+    finally:
+        finder.close()
+
+
+class NdiFrames:
+    """Como `LatestFrame`, pero recibe una fuente NDI (la cámara fija).
+
+    NDI entrega el último cuadro cuando se le pide (FrameSync): un cuadro es
+    nuevo si cambió su marca de tiempo. Si la fuente no aparece o deja de
+    mandar, avisa y vuelve a conectarse.
+    """
+
+    def __init__(self, name: str, slug: str, extra_ips: str = "") -> None:
+        self.name = name
+        self.slug = slug
+        self.extra_ips = extra_ips
+        self._lock = threading.Lock()
+        self._frame = None
+        self._seq = 0
+        self._ndi = import_ndi()
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        Finder, Receiver, VideoFrameSync, RecvBandwidth, RecvColorFormat = self._ndi
+        finder = ndi_finder(Finder, self.extra_ips)
+        finder.open()
+        last_error = 0.0
+
+        def warn(message: str) -> None:
+            nonlocal last_error
+            now = time.time()
+            if now - last_error > 5.0:
+                emit_error(self.slug, message)
+                last_error = now
+
+        while True:
+            source = None
+            deadline = time.time() + NDI_FIND_SEC
+            while source is None and time.time() < deadline:
+                finder.wait_for_sources(timeout=1.0)
+                finder.update_sources()
+                source = finder.get_source(self.name)
+            if source is None:
+                warn(f"No se encuentra la fuente NDI «{self.name}». ¿Está encendida y en la misma red?")
+                continue
+            receiver = Receiver(
+                color_format=RecvColorFormat.BGRX_BGRA,
+                bandwidth=RecvBandwidth.highest,
+                recv_name="El Calvario Studio",
+            )
+            video = VideoFrameSync()
+            receiver.frame_sync.set_video_frame(video)
+            receiver.set_source(source)
+            last_stamp = None
+            last_new = time.time()
+            while time.time() - last_new < NDI_STALL_SEC:
+                time.sleep(1 / 60)
+                receiver.frame_sync.capture_video()
+                width, height = video.xres, video.yres
+                stamp = video.get_timestamp_posix()
+                if width == 0 or height == 0 or stamp == last_stamp:
+                    continue
+                last_stamp = stamp
+                last_new = time.time()
+                frame = frame_from_bgrx(video.get_array(), width, height, video.get_line_stride())
+                with self._lock:
+                    self._frame = frame
+                    self._seq += 1
+            warn("La fuente NDI dejó de mandar video, reconectando...")
+            receiver.disconnect()
+
+    def latest(self, after_seq: int):
+        with self._lock:
+            if self._seq == after_seq:
+                return None, after_seq
+            return self._frame, self._seq
+
+
 def look_of(frame, x1: float, y1: float, x2: float, y2: float, person: bool) -> Optional[list]:
     """Colores de la ropa dentro de una caja (en píxeles del cuadro).
 
@@ -213,6 +364,7 @@ def self_check(model, tracker_cfg: str, class_ids: list[int], device: str) -> in
     """Prueba lo que el empaquetado suele dejar afuera sin aviso:
     el operador nms de torchvision (sin él falla cada cuadro) y lap, que
     BoT-SORT importa al seguir (sin él ultralytics intenta instalarlo con pip).
+    También si carga NDI (cyndilib), pero sin él no falla: "ndi" dice si está.
     Emite {"type":"check","ok":...} y devuelve el código de salida."""
     try:
         import numpy as np  # type: ignore
@@ -235,7 +387,14 @@ def self_check(model, tracker_cfg: str, class_ids: list[int], device: str) -> in
     except Exception as e:
         emit({"type": "check", "ok": False, "device": device, "message": str(e)})
         return 1
-    emit({"type": "check", "ok": True, "device": device})
+    # NDI es opcional (la cámara fija también va por RTSP): si no carga, se
+    # avisa sin fallar.
+    try:
+        import_ndi()
+        ndi = None
+    except ImportError as e:
+        ndi = str(e)
+    emit({"type": "check", "ok": True, "device": device, "ndi": ndi is None, **({"ndi_error": ndi} if ndi else {})})
     return 0
 
 
@@ -267,10 +426,19 @@ def tracker_config() -> str:
     return path
 
 
-def main() -> int:
+def parse_args(argv=None):  # type: ignore[no-untyped-def]
     parser = argparse.ArgumentParser()
     parser.add_argument("--slug")
     parser.add_argument("--rtsp")
+    parser.add_argument("--ndi", help="Nombre de una fuente NDI, en vez de --rtsp")
+    parser.add_argument("--ndi-ip", default="", help="IP donde buscar fuentes NDI, además de la red")
+    parser.add_argument(
+        "--snapshot-every",
+        type=float,
+        default=0.0,
+        help="Segundos entre fotos chicas del cuadro (0: ninguna)",
+    )
+    parser.add_argument("--list-ndi", action="store_true", help="Lista las fuentes NDI de la red y sale")
     parser.add_argument("--model", default="yolov8n.pt", help="Ruta al modelo YOLO")
     parser.add_argument("--conf", type=float, default=0.4)
     parser.add_argument("--device", default="auto", help="auto, mps, cuda o cpu")
@@ -279,9 +447,24 @@ def main() -> int:
         action="store_true",
         help="Prueba el empaquetado sin cámara: analiza dos cuadros vacíos y sale",
     )
-    args = parser.parse_args()
-    if not args.check and not (args.slug and args.rtsp):
-        parser.error("faltan --slug y --rtsp")
+    args = parser.parse_args(argv)
+    if args.rtsp and args.ndi:
+        parser.error("--rtsp o --ndi, no los dos")
+    if not args.check and not args.list_ndi and not (args.slug and (args.rtsp or args.ndi)):
+        parser.error("faltan --slug y --rtsp (o --ndi)")
+    return args
+
+
+def main() -> int:
+    args = parse_args()
+    if args.list_ndi:
+        try:
+            names = list_ndi_sources(extra_ips=args.ndi_ip)
+        except ImportError as e:
+            emit_error("ndi", str(e))
+            return 1
+        emit({"type": "ndi_sources", "names": names})
+        return 0
 
     slug = args.slug or "check"
 
@@ -323,12 +506,20 @@ def main() -> int:
     if args.check:
         return self_check(model, tracker_cfg, class_ids, pick_device(args.device))
 
-    cap = open_capture(args.rtsp)
-    if cap is None:
-        emit_error(slug, f"No se pudo abrir RTSP {args.rtsp}")
-        return 1
-    reader = LatestFrame(args.rtsp, slug, cap)
+    if args.ndi:
+        try:
+            reader = NdiFrames(args.ndi, slug, args.ndi_ip)
+        except ImportError as e:
+            emit_error(slug, str(e))
+            return 1
+    else:
+        cap = open_capture(args.rtsp)
+        if cap is None:
+            emit_error(slug, f"No se pudo abrir RTSP {args.rtsp}")
+            return 1
+        reader = LatestFrame(args.rtsp, slug, cap)
     reader.start()
+    last_snapshot = 0.0
 
     device = pick_device(args.device)
     started = False
@@ -411,6 +602,11 @@ def main() -> int:
                 objects.append(obj)
 
         emit({"type": "tracks", "camera_slug": slug, "objects": objects})
+        if args.snapshot_every > 0 and now - last_snapshot >= args.snapshot_every:
+            last_snapshot = now
+            jpeg = snapshot_data_url(frame)
+            if jpeg is not None:
+                emit({"type": "snapshot", "camera_slug": slug, "jpeg": jpeg})
         forget_unseen(shown, now)
 
         for label, (score, (bx, by, bw, bh)) in best_per_label.items():

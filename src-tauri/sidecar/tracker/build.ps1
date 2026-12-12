@@ -75,6 +75,7 @@ try {
       "--name", "tracker",
       "--collect-all", "ultralytics",
       "--collect-all", "cv2",
+      "--collect-all", "cyndilib",
       "--hidden-import", "numpy",
       "--hidden-import", "lap"
     ) + $AddBinary + @("tracker.py"))
@@ -89,6 +90,9 @@ try {
     $Out = & (Join-Path $Dist "tracker.exe") --check --model $Model
     if ($LASTEXITCODE -ne 0) { throw "El detector empaquetado no pasó la prueba: $Out" }
     Write-Host $Out
+    if ($Out -match '"ndi": false') {
+      Write-Warning "El detector no carga NDI: la cámara fija solo podrá conectarse por RTSP."
+    }
   } else {
     Write-Warning "No se probó el detector: falta el modelo (scripts\fetch-model.ps1)."
   }

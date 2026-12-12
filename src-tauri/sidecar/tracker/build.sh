@@ -58,6 +58,7 @@ pyinstaller \
   --name tracker \
   --collect-all ultralytics \
   --collect-all cv2 \
+  --collect-all cyndilib \
   --hidden-import numpy \
   --hidden-import lap \
   "${TV_BINARIES[@]}" \
@@ -78,6 +79,23 @@ if [ "$(uname)" = "Darwin" ]; then
   # Ver aplanar_symlinks.py: con ellos la app pesaba ~1.45 GB.
   # Solo está probado en Mac (reescribe rpaths de Mach-O con install_name_tool).
   python aplanar_symlinks.py ../tracker-dist
+fi
+
+if [ -f ../yolov8n.pt ]; then
+  echo "==> Probando el detector empaquetado"
+  # Desde una carpeta temporal: guarda ahí la caché de matplotlib.
+  MODEL_ABS="$(cd .. && pwd)/yolov8n.pt"
+  DIST_ABS="$(cd ../tracker-dist && pwd)"
+  if ! OUT=$(cd "$(mktemp -d)" && "$DIST_ABS/tracker" --check --model "$MODEL_ABS"); then
+    echo "El detector empaquetado no pasó la prueba: $OUT" >&2
+    exit 1
+  fi
+  echo "$OUT"
+  case "$OUT" in
+    *'"ndi": false'*) echo "AVISO: el detector no carga NDI; la cámara fija solo podrá conectarse por RTSP." >&2 ;;
+  esac
+else
+  echo "AVISO: no se probó el detector, falta el modelo (scripts/fetch-model.sh)." >&2
 fi
 
 echo "==> Listo: ../tracker-dist/"

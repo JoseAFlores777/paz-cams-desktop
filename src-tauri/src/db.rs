@@ -8,7 +8,7 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, Utc};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -45,6 +45,36 @@ pub struct CameraPreset {
     pub thumbnail: Option<String>,
 }
 
+/// La cámara fija (vista general), opcional: ver `overview.rs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverviewCamera {
+    /// "ndi" o "rtsp".
+    pub source_kind: String,
+    /// El nombre de la fuente NDI ("EQUIPO (Cámara)") o la dirección RTSP
+    /// completa.
+    pub source: String,
+    /// Con NDI: IP donde buscar la fuente, además de la red (si está en otra
+    /// subred o la red no deja pasar el aviso de NDI).
+    #[serde(default)]
+    pub ndi_ip: Option<String>,
+    pub enabled: bool,
+}
+
+/// Un punto de la calibración de una PTZ con la cámara fija: alguien parado
+/// en `x`, `y` de la vista general (sus pies, ver `overview::ground`)
+/// quedaba centrado con este pan y tilt (y este zoom).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverviewPoint {
+    pub id: String,
+    pub camera_id: String,
+    pub x: f32,
+    pub y: f32,
+    pub pan: i16,
+    pub tilt: i16,
+    pub zoom: Option<u16>,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Copia de seguridad: lo necesario para pasar la app a otra computadora.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Backup {
@@ -58,6 +88,12 @@ pub struct Backup {
     /// suave), tal cual: la base no los interpreta.
     #[serde(default)]
     pub settings: serde_json::Value,
+    /// La cámara fija y la calibración de cada PTZ con ella (desde la 0.2.0;
+    /// las copias de antes no las traen).
+    #[serde(default)]
+    pub overview: Option<OverviewCamera>,
+    #[serde(default)]
+    pub overview_points: Vec<OverviewPoint>,
 }
 
 pub const BACKUP_APP: &str = "El Calvario Studio";
@@ -68,6 +104,7 @@ pub struct ImportSummary {
     pub cameras_added: usize,
     pub cameras_updated: usize,
     pub presets: usize,
+    pub overview_points: usize,
     /// Identificador de la cámara en la copia → el que tiene aquí (cambia
     /// cuando ya existía una con el mismo nombre interno).
     pub camera_ids: std::collections::HashMap<String, String>,
@@ -111,6 +148,7 @@ struct Migration {
 const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "tablas de cámaras, posiciones e historial", up: migration_1 },
     Migration { version: 2, name: "foto de cada posición", up: migration_2 },
+    Migration { version: 3, name: "cámara fija y su calibración", up: migration_3 },
 ];
 
 /// Las tablas de la primera versión. Las bases de antes de las migraciones
@@ -176,6 +214,49 @@ fn migration_2(conn: &Connection) -> Result<()> {
         conn.execute("ALTER TABLE camera_presets ADD COLUMN thumbnail TEXT", [])?;
     }
     Ok(())
+}
+
+/// La cámara fija (una sola: `id` siempre 1) y los puntos con que se
+/// calibra cada PTZ con ella.
+fn migration_3(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS overview_camera (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            source_kind TEXT NOT NULL,
+            source TEXT NOT NULL,
+            ndi_ip TEXT,
+            enabled INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS overview_points (
+            id TEXT PRIMARY KEY,
+            camera_id TEXT NOT NULL,
+            x REAL NOT NULL,
+            y REAL NOT NULL,
+            pan INTEGER NOT NULL,
+            tilt INTEGER NOT NULL,
+            zoom INTEGER,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_overview_points_camera ON overview_points(camera_id);
+        "#,
+    )?;
+    Ok(())
+}
+
+/// Una dirección RTSP sin la contraseña (`rtsp://usuario:clave@ip/…` →
+/// `rtsp://usuario@ip/…`), para la copia sin contraseñas.
+fn without_password(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let (authority, path) = rest.split_once('/').map_or((rest, None), |(a, p)| (a, Some(p)));
+    let Some((userinfo, host)) = authority.rsplit_once('@') else { return url.to_string() };
+    let user = userinfo.split(':').next().unwrap_or("");
+    let mut out = format!("{scheme}://{user}@{host}");
+    if let Some(p) = path {
+        out.push('/');
+        out.push_str(p);
+    }
+    out
 }
 
 /// Hasta qué migración llegó la base.
@@ -388,6 +469,93 @@ impl Db {
         Ok(())
     }
 
+    // ---------- Cámara fija ----------
+
+    pub fn get_overview(&self) -> Result<Option<OverviewCamera>> {
+        let conn = self.conn.lock();
+        let row = conn
+            .query_row(
+                "SELECT source_kind, source, ndi_ip, enabled FROM overview_camera WHERE id = 1",
+                [],
+                |r| {
+                    Ok(OverviewCamera {
+                        source_kind: r.get(0)?,
+                        source: r.get(1)?,
+                        ndi_ip: r.get(2)?,
+                        enabled: r.get::<_, i32>(3)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn set_overview(&self, o: &OverviewCamera) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO overview_camera (id, source_kind, source, ndi_ip, enabled) VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET source_kind = ?1, source = ?2, ndi_ip = ?3, enabled = ?4",
+            params![o.source_kind, o.source, o.ndi_ip, o.enabled as i32],
+        )?;
+        Ok(())
+    }
+
+    /// Los puntos de calibración de una cámara (o de todas), en el orden en
+    /// que se tomaron.
+    pub fn list_overview_points(&self, camera_id: Option<&str>) -> Result<Vec<OverviewPoint>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, camera_id, x, y, pan, tilt, zoom, created_at FROM overview_points
+             WHERE ?1 IS NULL OR camera_id = ?1 ORDER BY created_at, rowid",
+        )?;
+        let rows = stmt
+            .query_map([camera_id], |r| {
+                let created: String = r.get(7)?;
+                Ok(OverviewPoint {
+                    id: r.get(0)?,
+                    camera_id: r.get(1)?,
+                    x: r.get::<_, f64>(2)? as f32,
+                    y: r.get::<_, f64>(3)? as f32,
+                    pan: r.get(4)?,
+                    tilt: r.get(5)?,
+                    zoom: r.get(6)?,
+                    created_at: DateTime::parse_from_rfc3339(&created)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_overview_point(&self, mut p: OverviewPoint) -> Result<OverviewPoint> {
+        if p.id.is_empty() {
+            p.id = Uuid::new_v4().to_string();
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO overview_points (id, camera_id, x, y, pan, tilt, zoom, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                p.id, p.camera_id, f64::from(p.x), f64::from(p.y), p.pan, p.tilt, p.zoom,
+                p.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(p)
+    }
+
+    pub fn delete_overview_point(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM overview_points WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn clear_overview_points(&self, camera_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM overview_points WHERE camera_id = ?1", [camera_id])?;
+        Ok(())
+    }
+
     // ---------- Events ----------
 
     pub fn create_event(&self, mut ev: DetectionEvent) -> Result<DetectionEvent> {
@@ -471,8 +639,14 @@ impl Db {
             }
         }
         let mut presets = Vec::new();
+        let mut overview_points = Vec::new();
         for c in &cameras {
             presets.extend(self.list_presets(&c.id)?);
+            overview_points.extend(self.list_overview_points(Some(&c.id))?);
+        }
+        let mut overview = self.get_overview()?;
+        if let Some(o) = overview.as_mut().filter(|o| !with_passwords && o.source_kind == "rtsp") {
+            o.source = without_password(&o.source);
         }
         Ok(Backup {
             app: BACKUP_APP.to_string(),
@@ -481,6 +655,8 @@ impl Db {
             cameras,
             presets,
             settings,
+            overview,
+            overview_points,
         })
     }
 
@@ -554,6 +730,27 @@ impl Db {
                 params![saved.id, created_at.to_rfc3339()],
             )?;
             summary.presets += 1;
+        }
+        if let Some(o) = &backup.overview {
+            // Sin contraseña en la copia, se conserva la de aquí si es la
+            // misma dirección.
+            let mut o = o.clone();
+            if let Some(here) = self.get_overview()? {
+                if o.source_kind == "rtsp" && here.source_kind == "rtsp" && without_password(&here.source) == o.source {
+                    o.source = here.source;
+                }
+            }
+            self.set_overview(&o)?;
+        }
+        // La calibración de cada cámara que la trae reemplaza la de aquí.
+        let mut cleared = std::collections::HashSet::new();
+        for p in &backup.overview_points {
+            let Some(camera_id) = summary.camera_ids.get(&p.camera_id) else { continue };
+            if cleared.insert(camera_id.clone()) {
+                self.clear_overview_points(camera_id)?;
+            }
+            self.add_overview_point(OverviewPoint { id: String::new(), camera_id: camera_id.clone(), ..p.clone() })?;
+            summary.overview_points += 1;
         }
         Ok(summary)
     }
@@ -1026,6 +1223,87 @@ mod tests {
         let mut ajena = copia.clone();
         ajena.app = "Otra app".to_string();
         assert!(destino.import_backup(&ajena).is_err());
+    }
+
+    #[test]
+    fn guarda_la_camara_fija_y_su_calibracion() {
+        let db = db_en_memoria();
+        assert_eq!(db.get_overview().unwrap(), None, "sin cámara fija, como siempre");
+        let fija = OverviewCamera {
+            source_kind: "ndi".into(),
+            source: "MESA (Cámara fija)".into(),
+            ndi_ip: Some("192.168.0.40".into()),
+            enabled: true,
+        };
+        db.set_overview(&fija).unwrap();
+        assert_eq!(db.get_overview().unwrap(), Some(fija));
+        let rtsp = OverviewCamera {
+            source_kind: "rtsp".into(),
+            source: "rtsp://admin:clave@192.168.0.30:554/1".into(),
+            ndi_ip: None,
+            enabled: false,
+        };
+        db.set_overview(&rtsp).unwrap();
+        assert_eq!(db.get_overview().unwrap(), Some(rtsp.clone()), "hay una sola");
+
+        let altar = db.create_camera(camara("altar", "Altar")).unwrap();
+        let coro = db.create_camera(camara("coro", "Coro")).unwrap();
+        let punto = |camera_id: &str, x: f32, pan: i16| OverviewPoint {
+            id: String::new(),
+            camera_id: camera_id.to_string(),
+            x,
+            y: 0.7,
+            pan,
+            tilt: -40,
+            zoom: Some(0x1000),
+            created_at: Utc::now(),
+        };
+        let p1 = db.add_overview_point(punto(&altar.id, 0.2, -900)).unwrap();
+        db.add_overview_point(punto(&altar.id, 0.8, 900)).unwrap();
+        db.add_overview_point(punto(&coro.id, 0.5, 10)).unwrap();
+        let del_altar = db.list_overview_points(Some(&altar.id)).unwrap();
+        assert_eq!(del_altar.iter().map(|p| p.pan).collect::<Vec<_>>(), vec![-900, 900], "en el orden en que se tomaron");
+        assert_eq!(del_altar[0].tilt, -40);
+        assert_eq!(del_altar[0].zoom, Some(0x1000));
+        assert!((del_altar[0].x - 0.2).abs() < 1e-6);
+        assert_eq!(db.list_overview_points(None).unwrap().len(), 3);
+        db.delete_overview_point(&p1.id).unwrap();
+        assert_eq!(db.list_overview_points(Some(&altar.id)).unwrap().len(), 1);
+
+        // En la copia sin contraseñas, la dirección va sin la clave.
+        let sin = db.export_backup(false, serde_json::Value::Null).unwrap();
+        assert_eq!(sin.overview.as_ref().unwrap().source, "rtsp://admin@192.168.0.30:554/1");
+        assert_eq!(sin.overview_points.len(), 2);
+        let texto = serde_json::to_string(&sin).unwrap();
+        let copia: Backup = serde_json::from_str(&texto).unwrap();
+
+        // Otra PC, con la misma cámara fija (con clave) y el altar con otro
+        // id y una calibración vieja.
+        let otra = db_en_memoria();
+        otra.set_overview(&rtsp).unwrap();
+        let altar_alla = otra.create_camera(camara("altar", "Altar")).unwrap();
+        otra.add_overview_point(punto(&altar_alla.id, 0.1, 1)).unwrap();
+        otra.add_overview_point(punto(&altar_alla.id, 0.3, 2)).unwrap();
+        let r = otra.import_backup(&copia).unwrap();
+        assert_eq!(r.overview_points, 2);
+        assert_eq!(otra.get_overview().unwrap().unwrap().source, rtsp.source, "conserva la clave de aquí");
+        let ahora = otra.list_overview_points(Some(&altar_alla.id)).unwrap();
+        assert_eq!(ahora.iter().map(|p| p.pan).collect::<Vec<_>>(), vec![900], "reemplaza la calibración de esa cámara");
+
+        // Una copia de antes (sin cámara fija) se sigue cargando.
+        let mut vieja: serde_json::Value = serde_json::from_str(&texto).unwrap();
+        vieja.as_object_mut().unwrap().remove("overview");
+        vieja.as_object_mut().unwrap().remove("overview_points");
+        let vieja: Backup = serde_json::from_value(vieja).unwrap();
+        assert!(vieja.overview.is_none() && vieja.overview_points.is_empty());
+    }
+
+    #[test]
+    fn quita_la_clave_de_una_direccion() {
+        assert_eq!(without_password("rtsp://admin:x@1.2.3.4:554/1"), "rtsp://admin@1.2.3.4:554/1");
+        assert_eq!(without_password("rtsp://1.2.3.4/1"), "rtsp://1.2.3.4/1");
+        assert_eq!(without_password("rtsp://admin@1.2.3.4"), "rtsp://admin@1.2.3.4");
+        assert_eq!(without_password("rtsp://a:b@c@1.2.3.4/x"), "rtsp://a@1.2.3.4/x");
     }
 
     #[test]

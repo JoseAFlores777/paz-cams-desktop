@@ -63,6 +63,56 @@ export function useTracks(slug: string): TrackObject[] {
   return objects;
 }
 
+/**
+ * Lo último de la cámara fija: su foto (cada medio segundo), si el detector
+ * está corriendo y su último error. La foto se borra si deja de llegar.
+ */
+export function useOverviewFeed(slug: string): {
+  jpeg: string | null;
+  running: boolean;
+  error: string | null;
+} {
+  const [jpeg, setJpeg] = useState<string | null>(null);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: UnlistenFn | undefined;
+    let stale: ReturnType<typeof setTimeout> | undefined;
+
+    listen<TrackerMessage>("tracker-event", (event) => {
+      const msg = event.payload;
+      if (msg.camera_slug !== slug) return;
+      if (msg.type === "snapshot") {
+        setJpeg(msg.jpeg);
+        setRunning(true);
+        setError(null);
+        if (stale) clearTimeout(stale);
+        stale = setTimeout(() => setJpeg(null), 4000);
+      } else if (msg.type === "started") {
+        setRunning(true);
+        setError(null);
+      } else if (msg.type === "error") {
+        setError(msg.message);
+      } else if (msg.type === "stopped") {
+        setRunning(false);
+        setJpeg(null);
+      }
+    })
+      .then((fn) => (cancelled ? fn() : (unlisten = fn)))
+      .catch(console.error);
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+      if (stale) clearTimeout(stale);
+    };
+  }, [slug]);
+
+  return { jpeg, running, error };
+}
+
 /** A quién sigue la cámara, si a alguien. */
 export function useFollowState(
   cameraId: string | undefined,

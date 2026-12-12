@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { labelOf } from "../lib/labels";
-import type { Camera, DetectionEvent, TrackerMessage } from "../types";
+import { OVERVIEW_SLUG, type Camera, type DetectionEvent, type TrackerMessage } from "../types";
 import { useTrackerEvents } from "../hooks/useTrackerEvents";
 import { Modal } from "./Modal";
 import { Icon } from "./Icon";
@@ -117,7 +117,8 @@ export function EventsPage() {
   }, []);
   const onTrackerEvent = useCallback(
     (msg: TrackerMessage) => {
-      if (msg.type !== "detection" || pending.current) return;
+      // La cámara fija no deja historial.
+      if (msg.type !== "detection" || msg.camera_slug === OVERVIEW_SLUG || pending.current) return;
       pending.current = setTimeout(() => {
         pending.current = null;
         reload();
