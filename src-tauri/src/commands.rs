@@ -141,8 +141,10 @@ pub async fn ptz_zoom_in(
     camera_id: String,
     gentle: Option<bool>,
     state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
 ) -> Result<(), String> {
     let cam = find_camera(&state, &camera_id)?;
+    auto.manual_zoom(&cam.slug).await;
     let cmd = if gentle.unwrap_or(false) { zoom_tele_speed(ZOOM_SPEED_GENTLE) } else { zoom_tele() };
     visca_client::send(&cam.ip_address, cam.visca_port, &cmd)
         .await
@@ -155,8 +157,10 @@ pub async fn ptz_zoom_out(
     camera_id: String,
     gentle: Option<bool>,
     state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
 ) -> Result<(), String> {
     let cam = find_camera(&state, &camera_id)?;
+    auto.manual_zoom(&cam.slug).await;
     let cmd = if gentle.unwrap_or(false) { zoom_wide_speed(ZOOM_SPEED_GENTLE) } else { zoom_wide() };
     visca_client::send(&cam.ip_address, cam.visca_port, &cmd)
         .await

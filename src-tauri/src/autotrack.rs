@@ -30,7 +30,8 @@ use crate::db::Camera;
 use crate::tracker::{TrackObject, TrackerMessage};
 use crate::visca::{
     pan_tilt, pan_tilt_stop, parse_zoom_position, preset_speed, recall_preset, zoom_inquiry,
-    PtzDirection, PRESET_SPEED_GENTLE,
+    zoom_stop, zoom_tele_speed, zoom_wide_speed, PtzDirection, PRESET_SPEED_GENTLE,
+    ZOOM_SPEED_GENTLE,
 };
 use crate::visca_client;
 use serde::{Deserialize, Serialize};
@@ -86,6 +87,13 @@ const MIN_INTERVAL: Duration = Duration::from_millis(120);
 const RESEND_EVERY: Duration = Duration::from_secs(1);
 /// Sin ver a la persona este tiempo, la cámara se detiene.
 const STOP_AFTER: Duration = Duration::from_millis(300);
+/// Si se dejó de ver en medio del cuadro mientras la cámara la acompañaba
+/// caminando (ver `Follow::walking`), la cámara sigue igual hasta esto en vez
+/// de parar a los `STOP_AFTER`: con la cámara girando rápido el video se
+/// borronea y el detector la pierde unos cuadros. Antes paraba, y al volver a
+/// verla arrancaba de golpe para alcanzarla (José, 2026-12-12: "cuando la
+/// gente se mueve rápido se pierde el foco" y "el movimiento es brusco").
+const COAST_FOR: Duration = Duration::from_millis(800);
 /// Sin verla este tiempo, se da por perdida.
 const LOST_AFTER: Duration = Duration::from_secs(4);
 /// Si dejó de verse tocando un costado del cuadro (a menos de esto del
@@ -146,9 +154,56 @@ const REATTACH_MIN_FRAMES: u32 = 6;
 /// Mientras se la espera, lo promediado de alguien que lleva esto sin verse
 /// se olvida.
 const WAIT_FORGET: Duration = Duration::from_secs(2);
+/// Su ropa no se ve igual de frente que de espaldas (un saco abierto con
+/// camisa blanca, y por detrás todo oscuro): José, 2026-12-12, "a veces
+/// cuando se da vuelta pierde de la nada el foco y después no la reconoce".
+/// Con una sola ropa aprendida, de espaldas ya no se parecía: no se aceptaba
+/// su número nuevo ni se la reconocía al volver. Por eso se guardan hasta
+/// `MAX_VIEWS` vistas. Una vista nueva (que no se parece a ninguna) se
+/// aprende solo con `NEW_VIEW_FRAMES` cuadros sin cortes con su mismo número,
+/// sin nadie cerca desde hace `CROSS_MEMORY` y sin que otro se vea como ella:
+/// así no se aprende la ropa de otra persona si les cambiaron los números.
+/// Mientras se aprende, desde `NEW_VIEW_HINT` cuadros ya cuenta para
+/// reconocerla (si se da vuelta y el detector le cambia el número a la vez).
+const MAX_VIEWS: usize = 4;
+const NEW_VIEW_FRAMES: u32 = 15;
+const NEW_VIEW_HINT: u32 = 3;
+/// Una vista a medio aprender que lleva esto sin cuadros se descarta.
+const NEW_VIEW_FORGET: Duration = Duration::from_secs(1);
+/// Cuánto se recuerda que alguien estuvo cerca de ella. BoT-SORT solo les
+/// cambia los números a dos que se acercan: sin eso no se pasa a otro número
+/// por la ropa estando ella a la vista (antes bastaba que ella dejara de
+/// parecerse, y al darse vuelta podía pasarse a otra persona vestida como
+/// ella de frente).
+const CROSS_MEMORY: Duration = Duration::from_secs(3);
+/// Otro número cuya caja coincide con la de ella al menos esto (área común
+/// sobre área total) es la misma persona detectada dos veces (pasa con el
+/// video borroso): no se anota entre los que estaban junto a ella, que ya
+/// nunca se aceptarían como ella.
+const DUPLICATE_IOU: f32 = 0.5;
 /// Dos cajas se tapan si comparten más que esto del área de la más chica:
 /// mientras se cruzan, la ropa de una se mezcla con la de la otra.
 const OVERLAP: f32 = 0.15;
+/// Zoom inteligente (José, 2026-12-12: "cuando no encuentra a la persona,
+/// que se coloque en su espacio seguro y alargue un poco el zoom para
+/// encontrar de nuevo a la persona"). Esperándola, cuando el zoom deja de
+/// cambiar (`ZOOM_STILL`: la cámara terminó de llegar al plano seguro) y
+/// pasado `ZOOM_OPEN_AFTER`, abre el zoom despacio hasta ver `ZOOM_OPEN`
+/// veces más ancho, si no está ya casi todo abierto (`ZOOM_OPEN_MIN`)...
+const ZOOM_OPEN: f32 = 1.5;
+const ZOOM_OPEN_AFTER: Duration = Duration::from_millis(1500);
+const ZOOM_STILL: Duration = Duration::from_secs(1);
+const ZOOM_OPEN_MIN: u16 = 0x0400;
+/// ...y al reconocerla, con ella ya dentro del cuadro guía y la cámara
+/// quieta, lo cierra despacio hasta el zoom con que se la seguía, sin que su
+/// caja pase de `ZOOM_MAX_HEIGHT` del alto del cuadro. Si sale del cuadro
+/// guía mientras tanto, para el zoom y sigue cuando vuelva a estar dentro.
+const ZOOM_MAX_HEIGHT: f32 = 0.8;
+/// Diferencias de zoom menores que esto no se corrigen.
+const ZOOM_CLOSE_ENOUGH: u16 = 0x0100;
+/// Un movimiento de zoom que no llega en esto (la cámara no contesta el
+/// zoom, o no se mueve) se detiene igual.
+const ZOOM_GIVE_UP: Duration = Duration::from_secs(8);
 /// Si el detector deja de mandar cuadros (stream caído), se actúa como si la
 /// persona hubiera desaparecido, para que la cámara no siga girando a ciegas.
 const STALE_FRAMES: Duration = Duration::from_millis(400);
@@ -208,6 +263,16 @@ const GAIN: f32 = 1.5;
 const BOOST: f32 = 5.0;
 const BOOST_FROM: f32 = 0.15;
 const MAX_IMAGE_SPEED: f32 = 2.8;
+/// Acompañando a quien camina, no se pasa a la velocidad VISCA vecina hasta
+/// que lo pedido quede a esta fracción del camino hacia ella (con 0.5 se
+/// cambiaba apenas la otra quedaba más cerca). José, 2026-12-12: "el
+/// movimiento es brusco". Caminando a paso parejo, lo pedido cae entre dos
+/// velocidades y la cámara alternaba 4 y 5 (o 2 y 3) cada 130 ms: unos 30
+/// cambios en 6 s, cada uno un tirón en el video. En simulación, de 0.95 a
+/// 1.2 da lo mismo; con 0.85, una cámara que corre la imagen la mitad de lo
+/// medido tardaba más en dejarla al centro. Acercándose al centro o
+/// alcanzándola no se aplica: ahí hace falta la justa.
+const SPEED_HOLD: f32 = 0.95;
 /// Después de parar un eje, no arrancarlo de nuevo hasta que el video muestre
 /// la cámara quieta, salvo que la persona ya esté lejos.
 const SETTLE: Duration = Duration::from_millis(600);
@@ -269,8 +334,10 @@ const PACE_MIN: f32 = 0.02;
 /// Lo mandado que se recuerda, para descontar lo que la cámara se movió.
 const HISTORY_KEEP: Duration = Duration::from_secs(2);
 /// Cada cuánto se le pregunta el zoom a la cámara mientras se sigue (el
-/// operador puede cambiarlo), y cuánto se espera la respuesta.
+/// operador puede cambiarlo), más seguido mientras el seguimiento mueve el
+/// zoom (para pararlo cerca de donde iba), y cuánto se espera la respuesta.
 const ZOOM_POLL_EVERY: Duration = Duration::from_millis(500);
+const ZOOM_POLL_ZOOMING: Duration = Duration::from_millis(200);
 const ZOOM_REPLY_TIMEOUT: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -302,6 +369,17 @@ pub enum Command {
     Move(Motion),
     Stop,
     RecallPreset(u8),
+    /// Abrir el zoom despacio (`true`) o cerrarlo.
+    ZoomWide(bool),
+    ZoomStop,
+}
+
+/// Un movimiento de zoom del seguimiento en curso.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ZoomGoal {
+    target: u16,
+    wide: bool,
+    since: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,11 +462,19 @@ pub struct Follow {
     /// haya cuadros nuevos suficientes para estimarla (si no, al volver a
     /// verla la cámara la creería quieta y se detendría).
     velocity_before: Option<(f32, f32)>,
+    /// Lo mismo para acompañarla (ver `pace`): sin eso, al volver a verla
+    /// tras unos cuadros sin verla, la cámara la creía quieta y paraba.
+    pace_before: Option<((f32, f32), (f32, f32))>,
     /// Si se la está buscando hacia donde salió del cuadro.
     search: Search,
     guide: Guide,
     /// Su ropa, aprendida en los cuadros en que no se tapaba con nadie.
-    look: Option<Look>,
+    look: Appearance,
+    /// Cuándo se vio por última vez cerca de ella cada otro número (ver
+    /// `CROSS_MEMORY`).
+    near: HashMap<u32, Instant>,
+    /// Desde cuándo se la sigue con el número de ahora sin cortes.
+    id_since: Instant,
     /// La ropa de los demás números la última vez que se vieron solos (y no
     /// se veían como ella).
     others_look: HashMap<u32, Vec<f32>>,
@@ -398,6 +484,18 @@ pub struct Follow {
     look_logged_at: Option<Instant>,
     /// Mientras se la espera, cada número que se ve sin taparse con nadie.
     waiting: HashMap<u32, Seen>,
+    /// Desde cuándo se la espera.
+    waiting_since: Option<Instant>,
+    /// Cuándo cambió el zoom por última vez (según lo que contesta la
+    /// cámara).
+    zoom_changed_at: Option<Instant>,
+    /// El zoom con que se la seguía cuando se perdió: para volver a él al
+    /// reconocerla (ver `ZOOM_OPEN`).
+    zoom_before: Option<u16>,
+    /// Si ya se abrió el zoom en esta espera.
+    zoom_opened: bool,
+    /// El zoom que se está moviendo ahora, si alguno.
+    zoom_goal: Option<ZoomGoal>,
 }
 
 /// Alguien visto mientras se la espera.
@@ -448,6 +546,80 @@ impl Look {
     }
 }
 
+/// Su ropa, en hasta `MAX_VIEWS` vistas (ver `MAX_VIEWS`).
+#[derive(Debug, Clone, Default)]
+struct Appearance {
+    views: Vec<Look>,
+    /// Una vista que todavía se está aprendiendo, y cuándo tuvo su último
+    /// cuadro.
+    new_view: Option<(Look, Instant)>,
+}
+
+impl Appearance {
+    /// Si ya se conoce su ropa (la primera vista).
+    fn ready(&self) -> bool {
+        self.views.first().is_some_and(Look::ready)
+    }
+
+    /// Cuánto se parece `look` a ella: a la vista que más se parece.
+    fn like(&self, look: &[f32]) -> f32 {
+        let pending = self.new_view.as_ref().map(|(l, _)| l).filter(|l| l.samples >= NEW_VIEW_HINT);
+        self.views
+            .iter()
+            .filter(|l| l.ready())
+            .chain(pending)
+            .map(|l| similarity(look, &l.hist))
+            .fold(0.0, f32::max)
+    }
+
+    /// Un cuadro en que se la ve sola. `safe`: con su mismo número desde
+    /// hace rato y sin nadie cerca (ver `MAX_VIEWS`); solo así se aprende una
+    /// vista nueva. Devuelve si aprendió una.
+    fn learn(&mut self, look: &[f32], safe: bool, now: Instant) -> bool {
+        if self.new_view.as_ref().is_some_and(|(_, at)| now.duration_since(*at) > NEW_VIEW_FORGET) {
+            self.new_view = None;
+        }
+        let Some(first) = self.views.first_mut() else {
+            self.views.push(Look { hist: look.to_vec(), samples: 1 });
+            return false;
+        };
+        if !first.ready() {
+            first.learn(look);
+            return false;
+        }
+        let best = self
+            .views
+            .iter_mut()
+            .map(|l| (similarity(look, &l.hist), l))
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((like, view)) = best {
+            if like >= LOOK_DIFFERENT {
+                view.learn(look);
+                return false;
+            }
+        }
+        if !safe {
+            self.new_view = None;
+            return false;
+        }
+        let (view, at) = self
+            .new_view
+            .get_or_insert_with(|| (Look { hist: look.to_vec(), samples: 0 }, now));
+        view.learn(look);
+        *at = now;
+        if view.samples < NEW_VIEW_FRAMES {
+            return false;
+        }
+        let (view, _) = self.new_view.take().expect("recién puesta");
+        if self.views.len() >= MAX_VIEWS {
+            // La primera se conserva: es como se la eligió.
+            self.views.remove(1);
+        }
+        self.views.push(Look { samples: LOOK_MIN_SAMPLES.max(view.samples), ..view });
+        true
+    }
+}
+
 /// Cuánto se parecen dos histogramas de ropa (lo que comparten: 0 a 1).
 fn similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() {
@@ -459,6 +631,28 @@ fn similarity(a: &[f32], b: &[f32]) -> f32 {
 /// Si `o` no se tapa con nadie de su clase en el cuadro.
 fn alone(o: &TrackObject, objects: &[TrackObject]) -> bool {
     objects.iter().all(|p| p.id == o.id || p.label != o.label || !overlap(o, p))
+}
+
+/// Si las cajas de `a` y `b` coinciden tanto que son la misma persona (ver
+/// `DUPLICATE_IOU`).
+fn duplicate(a: &TrackObject, b: &TrackObject) -> bool {
+    let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+    let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    if w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let common = w * h;
+    let union = a.w * a.h + b.w * b.h - common;
+    union > 0.0 && common / union >= DUPLICATE_IOU
+}
+
+/// Si `o` está cerca de `target`: la caja de `target` ensanchada medio ancho
+/// por cada lado toca la de `o`.
+fn close(target: &TrackObject, o: &TrackObject) -> bool {
+    let margin = target.w / 2.0;
+    let w = (target.x + target.w + margin).min(o.x + o.w) - (target.x - margin).max(o.x);
+    let h = (target.y + target.h).min(o.y + o.h) - target.y.max(o.y);
+    w > 0.0 && h > 0.0
 }
 
 fn overlap(a: &TrackObject, b: &TrackObject) -> bool {
@@ -527,7 +721,11 @@ impl Follow {
             label: target.label.clone(),
             last_box: BBox::of(target),
             last_seen: now,
-            others: objects.iter().map(|o| o.id).filter(|id| *id != target_id).collect(),
+            others: objects
+                .iter()
+                .filter(|o| o.id != target_id && !duplicate(o, target))
+                .map(|o| o.id)
+                .collect(),
             phase: Phase::Following,
             sent: Sent::Nothing,
             last_sent_at: None,
@@ -541,19 +739,113 @@ impl Follow {
             walking: [false; 2],
             samples: Vec::new(),
             velocity_before: None,
+            pace_before: None,
             search: Search::No,
             guide: Guide::default(),
-            look: None,
+            look: Appearance::default(),
+            near: HashMap::new(),
+            id_since: now,
             others_look: HashMap::new(),
             switch_to: None,
             look_logged_at: None,
             waiting: HashMap::new(),
+            waiting_since: None,
+            zoom_changed_at: None,
+            zoom_before: None,
+            zoom_opened: false,
+            zoom_goal: None,
         })
     }
 
-    /// La posición del zoom que contestó la cámara.
+    /// La posición del zoom, sin importar cuándo (en los tests).
+    #[cfg(test)]
     pub fn set_zoom(&mut self, zoom: u16) {
         self.zoom = Some(zoom);
+    }
+
+    /// Lo que contestó la cámara al preguntarle el zoom a esta hora.
+    pub fn zoom_reply(&mut self, zoom: u16, now: Instant) {
+        if self.zoom != Some(zoom) || self.zoom_changed_at.is_none() {
+            self.zoom_changed_at = Some(now);
+        }
+        self.zoom = Some(zoom);
+    }
+
+    /// Si el seguimiento está moviendo el zoom.
+    pub fn is_zooming(&self) -> bool {
+        self.zoom_goal.is_some()
+    }
+
+    /// El operador tocó el zoom: el seguimiento ya no lo mueve (ni lo
+    /// devuelve al reconocerla). No manda nada: el operador ya lo manda.
+    pub fn manual_zoom(&mut self) {
+        self.zoom_goal = None;
+        self.zoom_before = None;
+        self.zoom_opened = true;
+    }
+
+    /// El zoom inteligente (ver `ZOOM_OPEN`): qué mandarle al zoom ahora.
+    fn zoom_step(&mut self, now: Instant, step: &mut Step) {
+        let Some(zoom) = self.zoom else { return };
+        // Uno en curso: ¿llegó, se rindió, o ella salió del cuadro guía?
+        if let Some(goal) = self.zoom_goal {
+            let arrived = if goal.wide { zoom <= goal.target } else { zoom >= goal.target };
+            let pause = !goal.wide && !self.inside_guide();
+            if arrived || pause || now.duration_since(goal.since) >= ZOOM_GIVE_UP {
+                step.commands.push(Command::ZoomStop);
+                self.zoom_goal = None;
+                // Volviendo al zoom de antes: ya llegó o no hay caso. (Al
+                // abrirlo, el de antes se guarda para cuando se la reconozca.)
+                if !goal.wide && !pause {
+                    self.zoom_before = None;
+                }
+                if arrived {
+                    log::info!("El zoom llegó a {zoom:#06x}");
+                }
+            }
+            return;
+        }
+        match self.phase {
+            Phase::Waiting => {
+                let still = self.zoom_changed_at.is_some_and(|t| now.duration_since(t) >= ZOOM_STILL);
+                let waited = self.waiting_since.is_some_and(|t| now.duration_since(t) >= ZOOM_OPEN_AFTER);
+                if self.zoom_opened || !still || !waited {
+                    return;
+                }
+                self.zoom_opened = true;
+                if zoom <= ZOOM_OPEN_MIN {
+                    return;
+                }
+                let target = zoom_for(image_per_unit(zoom) / ZOOM_OPEN);
+                log::info!("Esperando a #{}: se abre el zoom de {zoom:#06x} a {target:#06x}", self.target_id);
+                self.zoom_goal = Some(ZoomGoal { target, wide: true, since: now });
+                step.commands.push(Command::ZoomWide(true));
+            }
+            Phase::Following => {
+                let Some(before) = self.zoom_before else { return };
+                if self.is_moving() || !self.inside_guide() {
+                    return;
+                }
+                // Que no quede más alta que ZOOM_MAX_HEIGHT del cuadro.
+                let h = self.last_box.h.max(0.01);
+                let cap = zoom_for(image_per_unit(zoom) * ZOOM_MAX_HEIGHT / h).max(zoom);
+                let target = before.min(cap);
+                if target <= zoom.saturating_add(ZOOM_CLOSE_ENOUGH) {
+                    self.zoom_before = None;
+                    return;
+                }
+                log::info!("Se volvió a ver a #{}: se cierra el zoom de {zoom:#06x} a {target:#06x}", self.target_id);
+                self.zoom_goal = Some(ZoomGoal { target, wide: false, since: now });
+                step.commands.push(Command::ZoomWide(false));
+            }
+            Phase::Searching => {}
+        }
+    }
+
+    /// Si el punto de mira está dentro del cuadro guía en el último cuadro.
+    fn inside_guide(&self) -> bool {
+        let (ex, ey) = self.frame_error();
+        ex.abs() <= self.guide.w / 2.0 && ey.abs() <= self.guide.h / 2.0
     }
 
     /// Cambia el cuadro guía (también a mitad de un seguimiento).
@@ -585,20 +877,22 @@ impl Follow {
     /// Un cuadro nuevo del detector.
     pub fn on_frame(&mut self, objects: &[TrackObject], now: Instant) -> Step {
         if self.phase == Phase::Waiting {
-            return self.wait(objects, now);
+            let mut step = self.wait(objects, now);
+            self.zoom_step(now, &mut step);
+            return step;
         }
         let mut step = Step::default();
 
         let mut target = objects.iter().find(|o| o.id == self.target_id);
         let new = match target {
-            Some(t) => self.swapped(objects, t),
+            Some(t) => self.swapped(objects, t, now),
             None => self.reacquire(objects, now),
         };
         if let Some(new) = new {
             let by_look = matches!(self.switch_to, Some((id, _)) if id == new.id);
-            let model = self.look.as_ref().filter(|l| l.ready());
+            let model = Some(&self.look).filter(|l| l.ready());
             let like = |o: &TrackObject| match (model, o.look.as_deref()) {
-                (Some(m), Some(l)) => format!("{:.2}", similarity(l, &m.hist)),
+                (Some(m), Some(l)) => format!("{:.2}", m.like(l)),
                 _ => "?".to_string(),
             };
             log::debug!(
@@ -616,6 +910,7 @@ impl Follow {
             }
             self.others.remove(&new.id);
             self.target_id = new.id;
+            self.id_since = now;
             self.switch_to = None;
             step.change = Some(Change::Reacquired { new_id: new.id });
             if target.is_some() {
@@ -623,6 +918,7 @@ impl Follow {
                 // velocidad se estima de cero.
                 self.samples.clear();
                 self.velocity_before = None;
+                self.pace_before = None;
             }
             target = Some(new);
         }
@@ -636,9 +932,8 @@ impl Follow {
         self.last_seen = now;
         self.search = Search::No;
         self.add_sample(now);
-        self.others
-            .extend(objects.iter().map(|o| o.id).filter(|id| *id != self.target_id));
-        self.learn_looks(objects);
+        self.note_others(objects, target, now);
+        self.learn_looks(objects, now);
         self.log_looks(objects, now);
         if self.phase == Phase::Searching {
             self.phase = Phase::Following;
@@ -649,6 +944,7 @@ impl Follow {
 
         let desired = self.desired_motion(now);
         self.send(desired, now, &mut step);
+        self.zoom_step(now, &mut step);
         step
     }
 
@@ -660,6 +956,11 @@ impl Follow {
         if self.phase != Phase::Waiting && now.duration_since(last_frame) >= STALE_FRAMES {
             // Sin imagen no se la busca: girar a ciegas no la encontraría.
             self.on_missing(now, false, &mut step);
+        }
+        // Con el zoom en movimiento, pararlo a tiempo aunque no lleguen
+        // cuadros; y esperándola, abrirlo aunque no se vea a nadie.
+        if self.phase == Phase::Waiting || self.zoom_goal.is_some() {
+            self.zoom_step(now, &mut step);
         }
         step
     }
@@ -675,10 +976,20 @@ impl Follow {
                 step.commands.push(Command::RecallPreset(preset));
             }
             self.mark_sent(Sent::Stopped, now);
-            if self.look.as_ref().is_some_and(|l| l.ready()) {
+            if self.look.ready() {
                 log::info!("#{} se perdió de vista: se la espera para reconocerla por la ropa", self.target_id);
                 self.phase = Phase::Waiting;
                 self.waiting.clear();
+                self.waiting_since = Some(now);
+                self.zoom_opened = false;
+                // Con el zoom con que se la seguía se la vuelve a seguir.
+                if self.zoom_before.is_none() && self.zoom_goal.is_none() {
+                    self.zoom_before = self.zoom;
+                }
+                // Si el zoom se movía (cerrándolo al reconocerla), se para.
+                if self.zoom_goal.take().is_some() {
+                    step.commands.push(Command::ZoomStop);
+                }
                 step.change = Some(Change::Waiting);
             } else {
                 step.change = Some(Change::Lost);
@@ -698,8 +1009,14 @@ impl Follow {
             }
             _ => {}
         }
+        // Acompañándola, sigue de largo un momento (ver `COAST_FOR`).
+        let coasting = frames && gone < COAST_FOR && self.is_moving() && self.walking.iter().any(|w| *w);
         if let Some(m) = search {
             self.send(Some(m), now, step);
+        } else if coasting {
+            if let Sent::Moving(m) = self.sent {
+                self.send(Some(m), now, step);
+            }
         } else if gone >= STOP_AFTER && self.sent != Sent::Stopped {
             step.commands.push(Command::Stop);
             self.mark_sent(Sent::Stopped, now);
@@ -715,9 +1032,10 @@ impl Follow {
     /// `REATTACH_AFTER`), se la vuelve a seguir con su número.
     fn wait(&mut self, objects: &[TrackObject], now: Instant) -> Step {
         let mut step = Step::default();
-        let Some(model) = self.look.as_ref().map(|l| l.hist.clone()) else {
+        if self.look.views.is_empty() {
             return step;
-        };
+        }
+        let model = self.look.clone();
         for o in objects.iter().filter(|o| o.label == self.label && alone(o, objects)) {
             let Some(look) = o.look.as_deref() else { continue };
             let seen = self.waiting.entry(o.id).or_insert_with(|| Seen {
@@ -733,7 +1051,7 @@ impl Follow {
         self.waiting.retain(|_, s| now.duration_since(s.last) <= WAIT_FORGET);
         self.log_waiting(&model, now);
 
-        let like = |s: &Seen| similarity(&s.look.hist, &model);
+        let like = |s: &Seen| model.like(&s.look.hist);
         let found = objects
             .iter()
             .filter(|o| o.label == self.label && o.h >= WAIT_MIN_HEIGHT && !self.others.contains(&o.id))
@@ -752,15 +1070,17 @@ impl Follow {
 
         log::info!("Volvió a verse como #{} (ropa {how_like:.2}): se la sigue de nuevo", o.id);
         self.target_id = o.id;
+        self.id_since = now;
         self.last_box = BBox::of(o);
         self.last_seen = now;
         self.phase = Phase::Following;
         self.search = Search::No;
         self.samples.clear();
         self.velocity_before = None;
+        self.pace_before = None;
         self.switch_to = None;
         self.waiting.clear();
-        self.others.extend(objects.iter().map(|o| o.id).filter(|id| *id != self.target_id));
+        self.note_others(objects, o, now);
         self.add_sample(now);
         // Si la cámara todavía iba al plano seguro, se detiene ahí, y se
         // espera a que el video la muestre quieta antes de moverla; después
@@ -769,13 +1089,19 @@ impl Follow {
         self.mark_sent(Sent::Stopped, now);
         self.axis_stopped_at = [Some(now); 2];
         self.centering = [Some(Centering::START); 2];
+        self.waiting_since = None;
+        // Si el zoom se estaba abriendo, se para ahí; ya centrada, vuelve al
+        // de antes (ver `zoom_step`).
+        if self.zoom_goal.take().is_some() {
+            step.commands.push(Command::ZoomStop);
+        }
         step.change = Some(Change::Reattached { new_id: o.id });
         step
     }
 
     /// Una vez por segundo, en el log de depuración, cuánto se parece a ella
     /// cada uno de los que se ven mientras se la espera (y desde cuándo).
-    fn log_waiting(&mut self, model: &[f32], now: Instant) {
+    fn log_waiting(&mut self, model: &Appearance, now: Instant) {
         if !log::log_enabled!(log::Level::Debug)
             || self.look_logged_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
         {
@@ -794,7 +1120,7 @@ impl Follow {
                 } else {
                     ""
                 };
-                let like = similarity(&s.look.hist, model);
+                let like = model.like(&s.look.hist);
                 (*id, format!("#{id} {like:.2} ({secs:.1} s, alto {:.2}{why_not})", s.h))
             })
             .collect();
@@ -894,7 +1220,7 @@ impl Follow {
         let shown = |t: Instant| t.checked_sub(FRAME_AGE).unwrap_or(t);
         let (pan, tilt) = self.turned_between(shown(self.last_seen), shown(now));
         let (px, py) = (lx + vx * ahead - kx * pan, ly + vy * ahead - ky * tilt);
-        let model = self.look.as_ref().filter(|l| l.ready()).map(|l| l.hist.clone());
+        let model = Some(&self.look).filter(|l| l.ready());
         let near = objects
             .iter()
             .filter(|o| o.label == self.label && !self.others.contains(&o.id))
@@ -902,8 +1228,8 @@ impl Follow {
                 let ratio = if self.last_box.h > 0.0 { o.h / self.last_box.h } else { 1.0 };
                 ratio >= REACQUIRE_SIZE_RATIO.0 && ratio <= REACQUIRE_SIZE_RATIO.1
             })
-            .filter(|o| match (&model, &o.look) {
-                (Some(m), Some(l)) => similarity(l, m) >= LOOK_DIFFERENT,
+            .filter(|o| match (model, &o.look) {
+                (Some(m), Some(l)) => m.like(l) >= LOOK_DIFFERENT,
                 _ => true,
             })
             .map(|o| {
@@ -927,17 +1253,22 @@ impl Follow {
     /// BoT-SORT a veces les intercambia los números. Se nota en la ropa: con
     /// los dos ya sin taparse, el número seguido no se ve como ella y otro sí,
     /// varios cuadros seguidos. Devuelve ese otro.
-    fn swapped<'a>(&mut self, objects: &'a [TrackObject], target: &TrackObject) -> Option<&'a TrackObject> {
-        let model = self.look.as_ref().filter(|l| l.ready())?;
+    fn swapped<'a>(&mut self, objects: &'a [TrackObject], target: &TrackObject, now: Instant) -> Option<&'a TrackObject> {
+        let model = Some(&self.look).filter(|l| l.ready())?;
         let unlike = target
             .look
             .as_deref()
-            .is_some_and(|l| alone(target, objects) && similarity(l, &model.hist) < LOOK_DIFFERENT);
+            .is_some_and(|l| alone(target, objects) && model.like(l) < LOOK_DIFFERENT);
         if !unlike {
             self.switch_to = None;
             return None;
         }
         let candidate = self.look_match(objects, &[BBox::of(target).center()])?;
+        // Solo alguien que estuvo cerca de ella (ver `CROSS_MEMORY`).
+        if !self.near.get(&candidate.id).is_some_and(|t| now.duration_since(*t) <= CROSS_MEMORY) {
+            self.switch_to = None;
+            return None;
+        }
         self.confirm(candidate)
     }
 
@@ -951,7 +1282,7 @@ impl Follow {
             near.iter().any(|(x, y)| ((cx - x).powi(2) + (cy - y).powi(2)).sqrt() <= LOOK_DISTANCE)
         };
         let found = {
-            let model = &self.look.as_ref().filter(|l| l.ready())?.hist;
+            let model = Some(&self.look).filter(|l| l.ready())?;
             objects
                 .iter()
                 .filter(|o| o.id != self.target_id && o.label == self.label && alone(o, objects) && close(o))
@@ -962,7 +1293,7 @@ impl Follow {
                         .others_look
                         .get(&o.id)
                         .is_some_and(|old| similarity(look, old) < LOOK_DIFFERENT);
-                    (!was_other || changed).then(|| (o, similarity(look, model)))
+                    (!was_other || changed).then(|| (o, model.like(look)))
                 })
                 .filter(|(_, s)| *s >= LOOK_SAME)
                 .max_by(|a, b| a.1.total_cmp(&b.1))
@@ -988,25 +1319,48 @@ impl Follow {
     /// Aprende la ropa de cada uno con los cuadros en que no se tapa con
     /// nadie: la de ella mientras siga viéndose como ella, y la de los demás
     /// mientras no se vean como ella (así no se confunde cuál era cuál).
-    fn learn_looks(&mut self, objects: &[TrackObject]) {
+    fn learn_looks(&mut self, objects: &[TrackObject], now: Instant) {
+        // Si alguien más se ve como ella, quizá les cambiaron los números:
+        // no se aprende una vista nueva.
+        let lookalike = objects.iter().any(|o| {
+            o.id != self.target_id
+                && o.label == self.label
+                && o.look.as_deref().is_some_and(|l| self.look.ready() && self.look.like(l) >= LOOK_SAME)
+        });
+        let nobody_near = self.near.values().all(|t| now.duration_since(*t) > CROSS_MEMORY);
+        let safe = !lookalike && nobody_near && now.duration_since(self.id_since) >= CROSS_MEMORY;
         for o in objects.iter().filter(|o| o.label == self.label && alone(o, objects)) {
             let Some(look) = o.look.as_deref() else { continue };
             if o.id == self.target_id {
-                match &mut self.look {
-                    None => self.look = Some(Look { hist: look.to_vec(), samples: 1 }),
-                    Some(l) if !l.ready() || similarity(look, &l.hist) >= LOOK_DIFFERENT => l.learn(look),
-                    Some(_) => {}
+                if self.look.learn(look, safe, now) {
+                    log::info!(
+                        "Se aprendió otra vista de la ropa de #{} (ya van {})",
+                        self.target_id,
+                        self.look.views.len()
+                    );
                 }
             } else {
-                let like_her = self
-                    .look
-                    .as_ref()
-                    .is_some_and(|l| l.ready() && similarity(look, &l.hist) >= LOOK_SAME);
+                let like_her = self.look.ready() && self.look.like(look) >= LOOK_SAME;
                 if !like_her {
                     self.others_look.insert(o.id, look.to_vec());
                 }
             }
         }
+    }
+
+    /// Anota a los demás que se ven con ella: entre los que nunca son ella
+    /// (salvo una caja repetida sobre la de ella, ver `DUPLICATE_IOU`), y
+    /// cuándo estuvo cada uno cerca.
+    fn note_others(&mut self, objects: &[TrackObject], target: &TrackObject, now: Instant) {
+        for o in objects.iter().filter(|o| o.id != target.id) {
+            if !duplicate(o, target) {
+                self.others.insert(o.id);
+            }
+            if o.label == target.label && close(target, o) {
+                self.near.insert(o.id, now);
+            }
+        }
+        self.near.retain(|_, t| now.duration_since(*t) <= CROSS_MEMORY);
     }
 
     /// Una vez por segundo, en el log de depuración, cuánto se parece la
@@ -1018,14 +1372,17 @@ impl Follow {
         {
             return;
         }
-        let Some(model) = self.look.as_ref().filter(|l| l.ready()) else { return };
+        if !self.look.ready() {
+            return;
+        }
+        let model = &self.look;
         let parts: Vec<String> = objects
             .iter()
             .filter(|o| o.label == self.label)
             .filter_map(|o| {
                 let look = o.look.as_deref()?;
                 let mark = if alone(o, objects) { "" } else { "*" };
-                Some(format!("#{}{} {:.2}", o.id, mark, similarity(look, &model.hist)))
+                Some(format!("#{}{} {:.2}", o.id, mark, model.like(look)))
             })
             .collect();
         log::debug!("Ropa parecida a #{}: {}", self.target_id, parts.join(", "));
@@ -1049,6 +1406,10 @@ impl Follow {
             }
             _ => (None, None),
         };
+        let (current_x, current_y) = match self.sent {
+            Sent::Moving(m) => (moving_x.map(|_| m.pan_speed), moving_y.map(|_| m.tilt_speed)),
+            _ => (None, None),
+        };
         // Acercándose al centro, cuánto falta se cuenta por lo que giró.
         let ex = moving_x.and(self.nudge_remaining(0, now)).unwrap_or(ex);
         let ey = moving_y.and(self.nudge_remaining(1, now)).unwrap_or(ey);
@@ -1066,6 +1427,7 @@ impl Follow {
                 rest_error: self.rest_error(0, now),
                 image_per_unit: kx,
                 max_speed: MAX_SPEED_PAN,
+                current: current_x,
             },
             moving_x,
             now,
@@ -1082,6 +1444,7 @@ impl Follow {
             rest_error: self.rest_error(1, now),
             image_per_unit: ky,
             max_speed: MAX_SPEED_TILT,
+            current: current_y,
         };
         // La cabeza manda: si quedó más de HEAD_SLACK por encima de la
         // línea, o la cámara ya sube por ella y todavía no llega, se mueve
@@ -1248,6 +1611,7 @@ impl Follow {
         // empieza de nuevo, recordando a qué velocidad iba.
         if self.samples.last().is_some_and(|(t, ..)| taken.duration_since(*t) > STOP_AFTER) {
             self.velocity_before = Some(self.person_velocity());
+            self.pace_before = Some(self.pace());
             self.samples.clear();
         }
         let (ax, ay) = self.aim_point();
@@ -1290,6 +1654,11 @@ impl Follow {
     /// velocidad de la cámara (que divide por él): la cámara gira lo que la
     /// persona camina, según lo medido.
     fn pace(&self) -> ((f32, f32), (f32, f32)) {
+        if self.fit_since(PACE_WINDOW, VELOCITY_MIN_SPAN, STOPPING_RECENT).is_none() {
+            if let Some(before) = self.pace_before {
+                return before;
+            }
+        }
         let k = image_per_unit(self.zoom.unwrap_or(FALLBACK_ZOOM));
         let walking = self.fit_since(PACE_WINDOW, PACE_MIN_SPAN, STOPPING_RECENT).map_or((0.0, 0.0), |fit| {
             let share = PACE_TURN_SHARE * k;
@@ -1508,6 +1877,8 @@ struct Axis {
     rest_error: Option<f32>,
     image_per_unit: f32,
     max_speed: u8,
+    /// La velocidad VISCA a la que ya gira este eje, si gira.
+    current: Option<u8>,
 }
 
 /// Un eje que todavía no deja el punto justo al centro: después de moverse,
@@ -1597,7 +1968,24 @@ fn axis_command(
     }
     // Con mucho zoom puede pedir menos que la velocidad 1: va a 1 (si no,
     // arrancaría y pararía sin llegar nunca).
-    Some((image_speed > 0.0, speed_for(units, a.max_speed)))
+    // Acompañándola, sin saltar entre dos velocidades vecinas; acercándose
+    // al centro (o alcanzándola), la justa, para no pasarse ni quedarse corta.
+    let current = if walking_along { a.current } else { None };
+    Some((image_speed > 0.0, held_speed(units, current, a.max_speed)))
+}
+
+/// Como `speed_for`, pero si el eje ya gira a `current` la conserva mientras
+/// lo pedido no se acerque claramente a otra (ver `SPEED_HOLD`).
+fn held_speed(units: f32, current: Option<u8>, max: u8) -> u8 {
+    let ideal = speed_for(units, max);
+    let Some(c) = current.filter(|c| *c != ideal) else { return ideal };
+    let neighbor = if ideal > c { c + 1 } else { c - 1 };
+    let (uc, un) = (units_per_s(c), units_per_s(neighbor));
+    if (units - uc).abs() > SPEED_HOLD * (un - uc).abs() {
+        ideal
+    } else {
+        c
+    }
 }
 
 /// Si un eje quieto tiene que acercar el punto al centro: cuánto le falta,
@@ -1710,6 +2098,27 @@ fn image_per_unit(zoom: u16) -> f32 {
     t[t.len() - 1].1
 }
 
+/// El zoom con que la imagen se corre `k` anchos de cuadro por unidad de pan
+/// (lo inverso de `image_per_unit`): con `k` más chico, más abierto.
+fn zoom_for(k: f32) -> u16 {
+    let (mut lo, mut hi) = (ZOOM_IMAGE_PER_UNIT[0].0, ZOOM_IMAGE_PER_UNIT[ZOOM_IMAGE_PER_UNIT.len() - 1].0);
+    if k <= image_per_unit(lo) {
+        return lo;
+    }
+    if k >= image_per_unit(hi) {
+        return hi;
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if image_per_unit(mid) < k {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 /// Qué ejes mueve una dirección: (pan, tilt).
 fn axes(d: PtzDirection) -> (bool, bool) {
     match d {
@@ -1801,7 +2210,8 @@ impl AutoTracker {
         let slugs: Vec<String> = inner.follows.keys().cloned().collect();
         for slug in slugs {
             let Some(slot) = inner.follows.get_mut(&slug) else { continue };
-            if now.duration_since(slot.zoom_asked) >= ZOOM_POLL_EVERY {
+            let every = if slot.follow.is_zooming() { ZOOM_POLL_ZOOMING } else { ZOOM_POLL_EVERY };
+            if now.duration_since(slot.zoom_asked) >= every {
                 slot.zoom_asked = now;
                 self.ask_zoom(&slug, &slot.ip, slot.port);
             }
@@ -1819,7 +2229,7 @@ impl AutoTracker {
                 Ok(reply) => match parse_zoom_position(&reply) {
                     Some(zoom) => {
                         if let Some(slot) = me.inner.lock().await.follows.get_mut(&slug) {
-                            slot.follow.set_zoom(zoom);
+                            slot.follow.zoom_reply(zoom, Instant::now());
                         }
                     }
                     None => log::debug!("Respuesta de zoom rara de {}: {:02x?}", slug, reply),
@@ -1873,6 +2283,13 @@ impl AutoTracker {
         }
     }
 
+    /// El operador movió el zoom a mano: el seguimiento deja de moverlo.
+    pub async fn manual_zoom(&self, slug: &str) {
+        if let Some(slot) = self.inner.lock().await.follows.get_mut(slug) {
+            slot.follow.manual_zoom();
+        }
+    }
+
     pub async fn set_lost_preset(&self, slug: &str, preset: Option<u8>) {
         if let Some(slot) = self.inner.lock().await.follows.get_mut(slug) {
             slot.follow.set_lost_preset(preset);
@@ -1908,6 +2325,9 @@ impl AutoTracker {
         if slot.follow.is_moving() {
             send(&slot.ip, slot.port, &pan_tilt_stop()).await;
         }
+        if slot.follow.is_zooming() {
+            send(&slot.ip, slot.port, &zoom_stop()).await;
+        }
         log::info!("Se dejó de seguir en {} ({:?})", slug, reason);
         let _ = self.app.emit("follow-state", FollowState::idle(slug, reason));
         true
@@ -1926,6 +2346,10 @@ impl AutoTracker {
                     send(&ip, port, &preset_speed(PRESET_SPEED_GENTLE)).await;
                     recall_preset(*p)
                 }
+                // Despacio: la cámara quizá está al aire.
+                Command::ZoomWide(true) => zoom_wide_speed(ZOOM_SPEED_GENTLE),
+                Command::ZoomWide(false) => zoom_tele_speed(ZOOM_SPEED_GENTLE),
+                Command::ZoomStop => zoom_stop(),
             };
             send(&ip, port, &bytes).await;
         }
@@ -2048,6 +2472,7 @@ mod tests {
             rest_error: None,
             image_per_unit: image_per_unit(0x1072),
             max_speed: MAX_SPEED_PAN,
+            current: None,
         }
     }
 
@@ -2670,7 +3095,8 @@ mod tests {
             f.on_frame(&[vestida(5, 0.5, &m), vestida(6, 0.52, &m)], ms(t0, t));
             t += 33;
         }
-        assert!(similarity(&f.look.as_ref().unwrap().hist, &roja) > 0.99);
+        assert_eq!(f.look.views.len(), 1);
+        assert!(similarity(&f.look.views[0].hist, &roja) > 0.99);
         // Ya separadas, BoT-SORT les intercambió los números: la roja sigue
         // hacia la derecha con el 6. Se pasa al 6 tras LOOK_CONFIRM cuadros.
         let mut cambio = None;
@@ -2777,6 +3203,237 @@ mod tests {
             t += 33;
         }
         assert_eq!(f.target_id(), 8);
+    }
+
+    /// Sigue a la roja (#5) sola, de frente, hasta conocer su ropa y llevar
+    /// `CROSS_MEMORY` con su número sin nadie cerca. Devuelve el tiempo.
+    fn roja_sola(t0: Instant) -> (Follow, Vec<f32>, u64) {
+        let roja = ropa(0);
+        let mut f = Follow::start(&[vestida(5, 0.5, &roja)], 5, None, t0).unwrap();
+        let mut t = 0;
+        while t <= CROSS_MEMORY.as_millis() as u64 + 100 {
+            f.on_frame(&[vestida(5, 0.5, &roja)], ms(t0, t));
+            t += 33;
+        }
+        assert!(f.look.ready());
+        (f, roja, t)
+    }
+
+    #[test]
+    fn si_se_da_vuelta_aprende_como_se_ve_de_espaldas() {
+        // José, 2026-12-12: "a veces cuando se da vuelta pierde de la nada el
+        // foco de la persona y después no la reconoce". De frente se ve la
+        // camisa (roja); de espaldas, el saco (otro color).
+        let t0 = Instant::now();
+        let (mut f, roja, mut t) = roja_sola(t0);
+        let espalda = ropa(12);
+        assert!(similarity(&roja, &espalda) < LOOK_DIFFERENT);
+        for _ in 0..NEW_VIEW_FRAMES + 2 {
+            f.on_frame(&[vestida(5, 0.5, &espalda)], ms(t0, t));
+            t += 33;
+        }
+        assert_eq!(f.target_id(), 5);
+        assert_eq!(f.look.views.len(), 2);
+        // De espaldas, el detector le da otro número: es ella.
+        let mut cambio = None;
+        for _ in 0..3 {
+            cambio = cambio.or(f.on_frame(&[vestida(8, 0.52, &espalda)], ms(t0, t)).change);
+            t += 33;
+        }
+        assert_eq!(cambio, Some(Change::Reacquired { new_id: 8 }));
+        // Se pierde, y al volver de espaldas se la reconoce igual.
+        while f.phase() != Phase::Waiting {
+            f.on_frame(&[], ms(t0, t));
+            t += 33;
+            assert!(t < 20_000);
+        }
+        let desde = t;
+        loop {
+            let paso = f.on_frame(&[vestida(9, 0.3, &espalda)], ms(t0, t));
+            t += 33;
+            if paso.change.is_some() {
+                assert_eq!(paso.change, Some(Change::Reattached { new_id: 9 }));
+                break;
+            }
+            assert!(t - desde < 2000, "no la reconoció de espaldas");
+        }
+    }
+
+    #[test]
+    fn si_se_da_vuelta_y_le_cambian_el_numero_a_la_vez_es_ella() {
+        // Antes de terminar de aprender cómo se ve de espaldas, el detector
+        // la pierde y le da otro número: lo que ya vio de espaldas alcanza.
+        let t0 = Instant::now();
+        let (mut f, _, mut t) = roja_sola(t0);
+        let espalda = ropa(12);
+        for _ in 0..NEW_VIEW_HINT + 1 {
+            f.on_frame(&[vestida(5, 0.5, &espalda)], ms(t0, t));
+            t += 33;
+        }
+        let paso = f.on_frame(&[vestida(8, 0.51, &espalda)], ms(t0, t));
+        assert_eq!(paso.change, Some(Change::Reacquired { new_id: 8 }));
+    }
+
+    #[test]
+    fn al_darse_vuelta_no_se_pasa_a_otra_vestida_como_ella_de_frente() {
+        // Se da vuelta (ya no se parece) y a un costado, lejos de ella, hay
+        // otra de rojo: sin haberse acercado, nadie les cambió los números.
+        let t0 = Instant::now();
+        let (mut f, roja, mut t) = roja_sola(t0);
+        let espalda = ropa(12);
+        for _ in 0..30 {
+            let paso = f.on_frame(&[vestida(5, 0.4, &espalda), vestida(7, 0.75, &roja)], ms(t0, t));
+            t += 33;
+            assert_eq!(paso.change, None);
+        }
+        assert_eq!(f.target_id(), 5);
+        // Tampoco aprendió de espaldas: con otra que se ve como ella, quizá
+        // les cambiaron los números.
+        assert_eq!(f.look.views.len(), 1);
+    }
+
+    #[test]
+    fn una_caja_repetida_sobre_ella_no_queda_como_otra_persona() {
+        // Con el video borroso el detector a veces la encierra dos veces, y
+        // después sigue solo con el número nuevo: es ella.
+        let t0 = Instant::now();
+        let (mut f, roja, mut t) = roja_sola(t0);
+        for _ in 0..3 {
+            let mut doble = vestida(9, 0.51, &roja);
+            doble.w = 0.11;
+            f.on_frame(&[vestida(5, 0.5, &roja), doble], ms(t0, t));
+            t += 33;
+        }
+        let paso = f.on_frame(&[vestida(9, 0.52, &roja)], ms(t0, t));
+        assert_eq!(paso.change, Some(Change::Reacquired { new_id: 9 }));
+        // Alguien de verdad a su lado sí queda anotado.
+        f.on_frame(&[vestida(9, 0.52, &roja), vestida(10, 0.7, &ropa(16))], ms(t0, t + 33));
+        assert!(f.others.contains(&10));
+    }
+
+    #[test]
+    fn el_zoom_se_puede_calcular_al_reves() {
+        for zoom in [0x0000u16, 0x0800, 0x1072, 0x1800, 0x2000, 0x3000, 0x4000] {
+            let back = zoom_for(image_per_unit(zoom));
+            assert!(back.abs_diff(zoom) <= 1, "{zoom:#06x} -> {back:#06x}");
+        }
+        // Ver 1.5 veces más ancho es abrir el zoom.
+        assert!(zoom_for(image_per_unit(0x2000) / ZOOM_OPEN) < 0x2000);
+        assert_eq!(zoom_for(0.0), 0);
+    }
+
+    /// Las órdenes de zoom de un paso.
+    fn zoom_commands(step: &Step) -> Vec<Command> {
+        step.commands.iter().copied().filter(|c| matches!(c, Command::ZoomWide(_) | Command::ZoomStop)).collect()
+    }
+
+    #[test]
+    fn esperandola_abre_el_zoom_y_al_reconocerla_lo_devuelve() {
+        // José, 2026-12-12: "cuando no encuentra a la persona, que se
+        // coloque en su espacio seguro y alargue un poco el zoom para
+        // encontrar de nuevo a la persona".
+        let t0 = Instant::now();
+        let (mut f, roja, azul, mut t) = roja_y_azul(t0);
+        f.set_lost_preset(Some(2));
+        f.zoom_reply(0x2000, ms(t0, t));
+        // Se va y no vuelve: plano seguro.
+        loop {
+            let paso = f.on_frame(&[vestida(6, 0.7, &azul)], ms(t0, t));
+            t += 33;
+            if paso.change == Some(Change::Waiting) {
+                break;
+            }
+            assert!(t < 6000);
+        }
+        // La cámara va al plano seguro: el zoom cambia un rato. Mientras
+        // cambie no se toca; quieto un segundo (y pasado ZOOM_OPEN_AFTER),
+        // se abre despacio.
+        let desde = t;
+        let mut abrio = None;
+        while abrio.is_none() {
+            let since = t - desde;
+            if since % 495 == 0 {
+                let zoom = if since < 1500 { 0x2000 - (since as u16) * 2 } else { 0x2000 - 3000 };
+                f.zoom_reply(zoom, ms(t0, t));
+            }
+            let paso = f.on_frame(&[vestida(6, 0.7, &azul)], ms(t0, t));
+            if !zoom_commands(&paso).is_empty() {
+                abrio = Some((since, zoom_commands(&paso)));
+            }
+            t += 33;
+            assert!(since < 6000, "no abrió el zoom");
+        }
+        let (cuando, ordenes) = abrio.unwrap();
+        assert_eq!(ordenes, vec![Command::ZoomWide(true)]);
+        assert!(cuando >= 1500 + ZOOM_STILL.as_millis() as u64, "abrió a los {cuando} ms, con el zoom moviéndose");
+        assert!(f.is_zooming());
+        let meta = f.zoom_goal.unwrap().target;
+        assert_eq!(meta, zoom_for(image_per_unit(0x2000 - 3000) / ZOOM_OPEN));
+        // Llega: lo para, y no lo vuelve a abrir.
+        f.zoom_reply(meta, ms(t0, t));
+        assert_eq!(zoom_commands(&f.on_frame(&[vestida(6, 0.7, &azul)], ms(t0, t))), vec![Command::ZoomStop]);
+        t += 33;
+        for _ in 0..60 {
+            assert!(zoom_commands(&f.on_frame(&[vestida(6, 0.7, &azul)], ms(t0, t))).is_empty());
+            t += 33;
+        }
+        // Vuelve, al centro: se la reconoce y, quieta y dentro del cuadro
+        // guía, se cierra el zoom despacio hacia el de antes (0x2000), sin
+        // que quede más alta que ZOOM_MAX_HEIGHT.
+        let mut cerro = None;
+        for _ in 0..150 {
+            let paso = f.on_frame(&[vestida(9, 0.5, &roja), vestida(6, 0.8, &azul)], ms(t0, t));
+            t += 33;
+            if !zoom_commands(&paso).is_empty() {
+                cerro = Some(zoom_commands(&paso));
+                break;
+            }
+        }
+        assert_eq!(f.target_id(), 9);
+        assert_eq!(cerro, Some(vec![Command::ZoomWide(false)]));
+        let meta_vuelta = f.zoom_goal.unwrap().target;
+        let alto = 0.6 * image_per_unit(meta_vuelta) / image_per_unit(meta);
+        assert!(meta_vuelta <= 0x2000 && alto <= ZOOM_MAX_HEIGHT + 0.01, "{meta_vuelta:#06x}, alto {alto}");
+        // Si sale del cuadro guía, para el zoom; cuando vuelve, sigue.
+        let paso = f.on_frame(&[vestida(9, 0.9, &roja), vestida(6, 0.8, &azul)], ms(t0, t));
+        t += 33;
+        assert_eq!(zoom_commands(&paso), vec![Command::ZoomStop]);
+        let mut siguio = false;
+        for _ in 0..150 {
+            let paso = f.on_frame(&[vestida(9, 0.5, &roja), vestida(6, 0.8, &azul)], ms(t0, t));
+            t += 33;
+            if zoom_commands(&paso) == vec![Command::ZoomWide(false)] {
+                siguio = true;
+                break;
+            }
+        }
+        assert!(siguio);
+        f.zoom_reply(meta_vuelta, ms(t0, t));
+        assert_eq!(zoom_commands(&f.on_frame(&[vestida(9, 0.5, &roja)], ms(t0, t))), vec![Command::ZoomStop]);
+        assert!(!f.is_zooming());
+    }
+
+    #[test]
+    fn si_el_operador_toca_el_zoom_el_seguimiento_lo_deja() {
+        let t0 = Instant::now();
+        let (mut f, _, azul, mut t) = esperandola(t0);
+        f.zoom_reply(0x2000, ms(t0, t));
+        let mut abrio = false;
+        for _ in 0..120 {
+            let paso = f.on_frame(&[vestida(6, 0.7, &azul)], ms(t0, t));
+            t += 33;
+            if zoom_commands(&paso) == vec![Command::ZoomWide(true)] {
+                abrio = true;
+                break;
+            }
+        }
+        assert!(abrio);
+        f.manual_zoom();
+        assert!(!f.is_zooming());
+        for _ in 0..120 {
+            assert!(zoom_commands(&f.on_frame(&[vestida(6, 0.7, &azul)], ms(t0, t))).is_empty());
+            t += 33;
+        }
     }
 
     #[test]
@@ -3008,7 +3665,7 @@ mod tests {
                 let (at, v) = match c {
                     Command::Move(m) => (t + 150, motion_units(m).0),
                     Command::Stop => (t + 100, 0.0),
-                    Command::RecallPreset(_) => continue,
+                    Command::RecallPreset(_) | Command::ZoomWide(_) | Command::ZoomStop => continue,
                 };
                 // La orden nueva pisa a la que todavía no hacía efecto.
                 pending.retain(|(a, _)| *a < at);
@@ -3078,7 +3735,7 @@ mod tests {
                 let (at, v) = match c {
                     Command::Move(m) => (t + 150, motion_units(m).1),
                     Command::Stop => (t + 100, 0.0),
-                    Command::RecallPreset(_) => continue,
+                    Command::RecallPreset(_) | Command::ZoomWide(_) | Command::ZoomStop => continue,
                 };
                 pending.retain(|(a, _)| *a < at);
                 pending.push((at, v));
@@ -3314,6 +3971,9 @@ mod tests {
         // Si al cruzarse les intercambian los números, lo de antes no vale:
         // pudo ser de la otra persona.
         let (mut f, roja, azul, mut t) = roja_y_azul(t0);
+        let m = mezcla(&roja, &azul);
+        f.on_frame(&[vestida(5, 0.5, &m), vestida(6, 0.52, &m)], ms(t0, t));
+        t += 33;
         f.velocity_before = Some((0.5, 0.0));
         for _ in 0..LOOK_CONFIRM {
             f.on_frame(&[vestida(6, 0.3, &roja), vestida(5, 0.7, &azul)], ms(t0, t));
@@ -3411,6 +4071,71 @@ mod tests {
                     assert!(sim.reversals() <= 2, "{what}: {:?}", sim.commands);
                 }
             }
+        }
+    }
+
+    /// Cuántas veces cambió la velocidad del pan entre estos milisegundos.
+    fn speed_changes(sim: &Sim, from: u64, to: u64) -> usize {
+        let mut last = None;
+        let mut n = 0;
+        for (t, c) in sim.commands.iter().filter(|(t, _)| (from..to).contains(t)) {
+            let v = match c {
+                Command::Move(m) => motion_units(*m).0,
+                _ => 0.0,
+            };
+            if last.is_some_and(|l| l != v) {
+                n += 1;
+            }
+            last = Some(v);
+            let _ = t;
+        }
+        n
+    }
+
+    #[test]
+    fn acompana_a_paso_parejo_sin_cambiar_de_velocidad_a_cada_rato() {
+        // José, 2026-12-12: "el movimiento no es suave, es brusco". Caminando
+        // parejo, lo pedido caía entre dos velocidades y la cámara alternaba
+        // 4 y 5 (o 2 y 3) cada 130 ms: 20 cambios o más entre el segundo 2.5
+        // y el 7. Ahora conserva la que lleva hasta que haga falta otra.
+        for (zoom, paso) in [(0x1072u16, 0.3f32), (0x2000, 0.15), (0x2000, 0.3), (0x3000, 0.3)] {
+            let sim = simulate(zoom, 1.0, 10, walk(zoom, paso, 6.0));
+            let cambios = speed_changes(&sim, 2500, 7000);
+            let what = format!("zoom {zoom:#06x} paso {paso}");
+            assert!(cambios <= 12, "{what}: {cambios} cambios {:?}", sim.commands);
+            assert!(sim.worst_error() < 0.3, "{what}: se alejó {}", sim.worst_error());
+        }
+    }
+
+    #[test]
+    fn si_deja_de_verla_un_momento_mientras_camina_no_frena() {
+        // Con la cámara girando, el video se borronea y el detector la
+        // pierde unos cuadros en medio del cuadro (con el mismo número o con
+        // uno nuevo). Antes la cámara paraba a los 0.3 s y al volver a verla
+        // arrancaba de golpe para alcanzarla.
+        for renumber in [false, true] {
+            for (zoom, paso) in [(0x1072u16, 0.5f32), (0x2000, 0.3), (0x3000, 0.2)] {
+                let scene = Scene { renumber, hidden: Some((3000, 3500)) };
+                let sim = simulate_scene(zoom, MEASURED, 14, Guide::default(), scene, walk(zoom, paso, 6.0));
+                let what = format!("zoom {zoom:#06x} paso {paso} número nuevo {renumber}");
+                let paradas = sim.speeds[2500..7000].windows(2).filter(|w| w[0] != 0.0 && w[1] == 0.0).count();
+                assert_eq!(paradas, 0, "{what}: {:?}", sim.commands);
+                assert_eq!(sim.lost_at, None, "{what}");
+                assert!(sim.worst_error() < 0.45, "{what}: se alejó {}", sim.worst_error());
+                assert!(sim.final_error() < NEAR_CENTER, "{what}: quedó a {}", sim.final_error());
+                sim.assert_rate_ok(&what);
+            }
+        }
+        // Si se detiene mientras no se ve, la cámara se pasa un poco y
+        // vuelve, sin perderla.
+        for zoom in ZOOMS {
+            let scene = Scene { renumber: true, hidden: Some((3000, 3600)) };
+            let sim = simulate_scene(zoom, MEASURED, 12, Guide::default(), scene, walk(zoom, 0.3, 2.3));
+            let what = format!("se detiene tapada, zoom {zoom:#06x}");
+            assert_eq!(sim.lost_at, None, "{what}");
+            assert!(sim.worst_error() < 0.45, "{what}: se alejó {}", sim.worst_error());
+            assert!(sim.final_error() < NEAR_CENTER, "{what}: quedó a {}", sim.final_error());
+            assert!(sim.reversals() <= 1, "{what}: {:?}", sim.commands);
         }
     }
 }
