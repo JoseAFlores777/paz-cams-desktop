@@ -104,8 +104,11 @@ En **Cámaras** → **Guardar copia…** guarda en un archivo las cámaras, sus 
 
 ## Actualizar a una versión nueva
 
-Descarga el instalador nuevo y sigue los mismos pasos: se instala encima de la anterior. Tus cámaras, posiciones, fotos y ajustes se conservan.
-Por si acaso, antes guarda una copia: **Cámaras** → **Guardar copia…**.
+**En Windows**, la app avisa sola: cuando hay una versión nueva aparece **«Versión …»** abajo en la barra de la izquierda. Haz clic, lee qué trae y toca **«Descargar e instalar»**. No lo hagas con las cámaras al aire: el video se detiene y la app se cierra, se instala y se vuelve a abrir sola en un par de minutos. Antes guarda sola una copia de tus cámaras, posiciones y ajustes.
+
+Si después algo no queda bien: **Cámaras** → **Actualizaciones** → **Puntos de restauración** → **«Volver a esta»** en la de antes de actualizar.
+
+**En Mac** (o si tu versión es la 0.1.0), descarga el instalador nuevo y sigue los mismos pasos: se instala encima de la anterior. Tus cámaras, posiciones, fotos y ajustes se conservan. Por si acaso, antes guarda una copia: **Cámaras** → **Guardar copia…**.
 
 ## Desinstalar
 

@@ -49,7 +49,17 @@ Write-Host "==> Detector"
 
 Write-Host "==> Interfaz y app"
 Invoke-Checked { npm ci } "npm ci"
-Invoke-Checked { npx tauri build --bundles $Bundles } "tauri build"
+# Con la clave privada de firma, además el instalador firmado para que la app
+# se actualice sola (`.exe.sig` al lado del `.exe`; ver README,
+# «Actualizaciones»). Sin ella, el instalador de siempre.
+if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+  Write-Host "    (firmando el instalador para las actualizaciones)"
+  $UpdaterConfig = Join-Path $env:TEMP "el-calvario-updater.json"
+  '{"bundle":{"createUpdaterArtifacts":true}}' | Set-Content -Encoding ascii $UpdaterConfig
+  Invoke-Checked { npx tauri build --bundles $Bundles --config $UpdaterConfig } "tauri build"
+} else {
+  Invoke-Checked { npx tauri build --bundles $Bundles } "tauri build"
+}
 
 Write-Host ""
 Write-Host "Listo. Instaladores en src-tauri\target\release\bundle\"

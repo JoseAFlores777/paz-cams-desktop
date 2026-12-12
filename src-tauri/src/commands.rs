@@ -13,7 +13,8 @@ use crate::visca::{
     PRESET_SPEED_GENTLE, PRESET_SPEED_NORMAL, ZOOM_SPEED_GENTLE,
 };
 use crate::visca_client::{self, Reply};
-use crate::AppState;
+use crate::update::{self, RestorePoint, UpdateInfo};
+use crate::{AppState, StartupNotice};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
@@ -511,4 +512,47 @@ pub async fn import_backup(
 #[tauri::command]
 pub async fn discover_cameras() -> Result<Vec<DiscoveredCamera>, String> {
     discovery::discover().await.map_err(err)
+}
+
+// ---------- Actualizaciones ----------
+
+/// La última versión publicada, comparada con esta.
+#[tauri::command]
+pub async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
+    update::check(&app).await.map_err(|e| format!("{e:#}"))
+}
+
+/// Baja e instala la última versión, con un punto de restauración antes
+/// (con `settings`, los ajustes de la interfaz). En Windows la app se
+/// cierra para instalar y se vuelve a abrir sola; si vuelve, falló.
+#[tauri::command]
+pub async fn install_update(
+    settings: serde_json::Value,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    update::install(&app, &state.db, &state.app_data, settings)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Lo que pasó al abrir (actualización, restauración), una sola vez.
+#[tauri::command]
+pub fn startup_notice(state: State<'_, AppState>) -> Option<StartupNotice> {
+    state.notice.lock().take()
+}
+
+#[tauri::command]
+pub fn list_restore_points(state: State<'_, AppState>) -> Vec<RestorePoint> {
+    update::list_restore_points(&state.app_data)
+}
+
+/// Vuelve la base a un punto de restauración: reinicia la app y lo aplica
+/// al abrir, antes de abrir la base.
+#[tauri::command]
+pub fn restore_point(name: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    update::request_restore(&state.app_data, &name).map_err(|e| format!("{e:#}"))?;
+    log::info!("Se volverá al punto de restauración {name} al reiniciar");
+    crate::stop_sidecars(&app);
+    app.restart()
 }

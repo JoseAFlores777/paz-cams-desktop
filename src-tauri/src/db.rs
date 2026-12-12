@@ -6,11 +6,11 @@
 //! Linux: ~/.local/share/hn.pazopticas.cams/paz-cams.db
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -94,77 +94,186 @@ pub struct Db {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// Carpeta (junto a la base) donde quedan las copias automáticas: antes de
+/// cada migración y antes de cada actualización (ver `update.rs`).
+pub const RESTORE_DIR: &str = "respaldos";
+
+/// Un cambio de la estructura de la base. Cada versión de la app trae la
+/// lista entera; al abrir la base se corren, en orden, las que todavía no
+/// tiene (`PRAGMA user_version` dice hasta cuál llegó). Nunca se cambia ni
+/// se quita una ya publicada: se agrega otra al final.
+struct Migration {
+    version: u32,
+    name: &'static str,
+    up: fn(&Connection) -> Result<()>,
+}
+
+const MIGRATIONS: &[Migration] = &[
+    Migration { version: 1, name: "tablas de cámaras, posiciones e historial", up: migration_1 },
+    Migration { version: 2, name: "foto de cada posición", up: migration_2 },
+];
+
+/// Las tablas de la primera versión. Las bases de antes de las migraciones
+/// (versión 0.1.0) ya las tienen: por eso `IF NOT EXISTS`.
+fn migration_1(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS cameras (
+            id TEXT PRIMARY KEY,
+            slug TEXT UNIQUE NOT NULL,
+            name TEXT NOT NULL,
+            location TEXT NOT NULL,
+            ip_address TEXT NOT NULL,
+            rtsp_port INTEGER NOT NULL DEFAULT 554,
+            visca_port INTEGER NOT NULL DEFAULT 1259,
+            rtsp_path TEXT NOT NULL DEFAULT '/1',
+            rtsp_user TEXT,
+            rtsp_password TEXT,
+            ptz_enabled INTEGER NOT NULL DEFAULT 1,
+            tracking_enabled INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS camera_presets (
+            id TEXT PRIMARY KEY,
+            camera_id TEXT NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
+            preset_number INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(camera_id, preset_number)
+        );
+
+        CREATE TABLE IF NOT EXISTS detection_events (
+            id TEXT PRIMARY KEY,
+            camera_slug TEXT NOT NULL,
+            label TEXT NOT NULL,
+            start_time TEXT NOT NULL,
+            end_time TEXT,
+            top_score REAL NOT NULL,
+            bbox_x REAL NOT NULL,
+            bbox_y REAL NOT NULL,
+            bbox_w REAL NOT NULL,
+            bbox_h REAL NOT NULL,
+            snapshot_path TEXT,
+            clip_path TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_events_camera_time
+            ON detection_events(camera_slug, start_time DESC);
+        "#,
+    )?;
+    Ok(())
+}
+
+/// `camera_presets.thumbnail`. Las bases de 0.1.0 que ya la agregaron con el
+/// `ALTER TABLE` de antes la tienen.
+fn migration_2(conn: &Connection) -> Result<()> {
+    let has_thumbnail: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('camera_presets') WHERE name = 'thumbnail'")?
+        .exists([])?;
+    if !has_thumbnail {
+        conn.execute("ALTER TABLE camera_presets ADD COLUMN thumbnail TEXT", [])?;
+    }
+    Ok(())
+}
+
+/// Hasta qué migración llegó la base.
+fn schema_version(conn: &Connection) -> Result<u32> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
+/// Copia la base entera (consistente aunque esté abierta) a `to`.
+fn snapshot(conn: &Connection, to: &Path) -> Result<()> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if to.exists() {
+        std::fs::remove_file(to)?;
+    }
+    conn.execute("VACUUM INTO ?1", [to.to_string_lossy()])
+        .with_context(|| format!("No se pudo copiar la base a {:?}", to))?;
+    Ok(())
+}
+
+/// Corre las migraciones pendientes, cada una en su transacción: si una
+/// falla, esa no deja nada a medias. Devuelve hasta cuál llegó.
+fn migrate(conn: &Connection, migrations: &[Migration]) -> Result<u32> {
+    let from = schema_version(conn)?;
+    let mut current = from;
+    for m in migrations.iter().filter(|m| m.version > from) {
+        log::info!("Base de datos: migración {} ({})", m.version, m.name);
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let done = (m.up)(conn).and_then(|_| {
+            conn.execute_batch(&format!("PRAGMA user_version = {}", m.version))?;
+            Ok(())
+        });
+        match done {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e.context(format!("Falló la migración {} ({})", m.version, m.name)));
+            }
+        }
+        current = m.version;
+    }
+    Ok(current)
+}
+
 impl Db {
+    /// Abre la base y la pone al día con las migraciones (ver `Migration`).
+    /// Si a una base que ya tenía datos le falta alguna, antes la copia a
+    /// `respaldos/`; si una migración falla, deja la base como estaba antes
+    /// de la primera (desde esa copia) y devuelve el error.
     pub fn open(path: PathBuf) -> Result<Self> {
+        Self::open_with(path, MIGRATIONS)
+    }
+
+    fn open_with(path: PathBuf, migrations: &[Migration]) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
         let conn = Connection::open(&path)
             .with_context(|| format!("No pude abrir DB en {:?}", path))?;
-        let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
-        };
-        db.init()?;
-        Ok(db)
+        let current = schema_version(&conn)?;
+        let target = migrations.last().map_or(0, |m| m.version);
+        if current > target {
+            // Una versión más nueva de la app ya la migró (se volvió a una
+            // anterior): las migraciones solo agregan, así que se usa igual.
+            log::warn!("La base está en la versión {current} y esta app conoce hasta la {target}");
+        }
+        let has_data: bool = conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")?
+            .exists([])?;
+        let in_memory = path.as_os_str() == ":memory:";
+        let backup = (current < target && has_data && !in_memory).then(|| {
+            let stamp = Local::now().format("%Y-%m-%d_%H%M%S");
+            path.with_file_name(RESTORE_DIR).join(format!("antes-de-migrar-v{current}-a-v{target}_{stamp}.db"))
+        });
+        if let Some(to) = &backup {
+            snapshot(&conn, to).context("No se migró la base: no se pudo hacer la copia de antes")?;
+            log::info!("Copia de la base antes de migrar: {:?}", to);
+        }
+        if let Err(e) = migrate(&conn, migrations) {
+            drop(conn);
+            if let Some(from) = &backup {
+                std::fs::copy(from, &path)
+                    .with_context(|| format!("{e:#}. Y no se pudo volver a la copia {:?}", from))?;
+                log::error!("{e:#}: la base volvió a como estaba (copia {:?})", from);
+            }
+            return Err(e);
+        }
+        Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 
-    fn init(&self) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS cameras (
-                id TEXT PRIMARY KEY,
-                slug TEXT UNIQUE NOT NULL,
-                name TEXT NOT NULL,
-                location TEXT NOT NULL,
-                ip_address TEXT NOT NULL,
-                rtsp_port INTEGER NOT NULL DEFAULT 554,
-                visca_port INTEGER NOT NULL DEFAULT 1259,
-                rtsp_path TEXT NOT NULL DEFAULT '/1',
-                rtsp_user TEXT,
-                rtsp_password TEXT,
-                ptz_enabled INTEGER NOT NULL DEFAULT 1,
-                tracking_enabled INTEGER NOT NULL DEFAULT 0,
-                active INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL
-            );
+    /// Copia la base entera a `to` (para los puntos de restauración).
+    pub fn snapshot_to(&self, to: &Path) -> Result<()> {
+        snapshot(&self.conn.lock(), to)
+    }
 
-            CREATE TABLE IF NOT EXISTS camera_presets (
-                id TEXT PRIMARY KEY,
-                camera_id TEXT NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
-                preset_number INTEGER NOT NULL,
-                name TEXT NOT NULL,
-                description TEXT,
-                created_at TEXT NOT NULL,
-                UNIQUE(camera_id, preset_number)
-            );
-
-            CREATE TABLE IF NOT EXISTS detection_events (
-                id TEXT PRIMARY KEY,
-                camera_slug TEXT NOT NULL,
-                label TEXT NOT NULL,
-                start_time TEXT NOT NULL,
-                end_time TEXT,
-                top_score REAL NOT NULL,
-                bbox_x REAL NOT NULL,
-                bbox_y REAL NOT NULL,
-                bbox_w REAL NOT NULL,
-                bbox_h REAL NOT NULL,
-                snapshot_path TEXT,
-                clip_path TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_events_camera_time
-                ON detection_events(camera_slug, start_time DESC);
-            "#,
-        )?;
-        // Columnas que llegaron después: una base vieja no las tiene.
-        let has_thumbnail: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('camera_presets') WHERE name = 'thumbnail'")?
-            .exists([])?;
-        if !has_thumbnail {
-            conn.execute("ALTER TABLE camera_presets ADD COLUMN thumbnail TEXT", [])?;
-        }
-        Ok(())
+    /// Hasta qué migración llegó la base.
+    pub fn schema_version(&self) -> Result<u32> {
+        schema_version(&self.conn.lock())
     }
 
     // ---------- Cameras ----------
@@ -564,6 +673,118 @@ mod tests {
 
     fn db_en_memoria() -> Db {
         Db::open(PathBuf::from(":memory:")).expect("abrir DB en memoria")
+    }
+
+    /// Una carpeta temporal nueva para un test.
+    fn carpeta(nombre: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("paz-cams-test-{nombre}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Una base como la deja la versión 0.1.0: sin `user_version` y sin la
+    /// columna de la foto.
+    fn base_vieja(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        migration_1(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO cameras (id, slug, name, location, ip_address, created_at)
+             VALUES ('c1', 'templo', 'Templo', 'Nave', '192.168.0.19', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO camera_presets (id, camera_id, preset_number, name, created_at)
+             VALUES ('p1', 'c1', 1, 'Púlpito', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn respaldos(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir.join(RESTORE_DIR))
+            .map(|r| r.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn migra_una_base_de_la_version_anterior_sin_perder_nada() {
+        let dir = carpeta("migra");
+        let path = dir.join("paz-cams.db");
+        base_vieja(&path);
+        let db = Db::open(path.clone()).unwrap();
+        assert_eq!(db.schema_version().unwrap(), MIGRATIONS.last().unwrap().version);
+        let cams = db.list_cameras().unwrap();
+        assert_eq!(cams.len(), 1);
+        let presets = db.list_presets("c1").unwrap();
+        assert_eq!(presets[0].name, "Púlpito");
+        assert_eq!(presets[0].thumbnail, None);
+        // Antes de migrar, una copia.
+        assert_eq!(respaldos(&dir).len(), 1);
+        drop(db);
+        // Abrirla otra vez no migra ni copia nada.
+        Db::open(path).unwrap();
+        assert_eq!(respaldos(&dir).len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn una_base_nueva_no_necesita_copia() {
+        let dir = carpeta("nueva");
+        let db = Db::open(dir.join("paz-cams.db")).unwrap();
+        assert_eq!(db.schema_version().unwrap(), MIGRATIONS.last().unwrap().version);
+        assert!(respaldos(&dir).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn migration_rota(conn: &Connection) -> Result<()> {
+        conn.execute("ALTER TABLE cameras ADD COLUMN a_medias TEXT", [])?;
+        anyhow::bail!("algo salió mal")
+    }
+
+    #[test]
+    fn si_una_migracion_falla_la_base_queda_como_estaba() {
+        let dir = carpeta("falla");
+        let path = dir.join("paz-cams.db");
+        base_vieja(&path);
+        let con_rota = [
+            Migration { version: 1, name: "tablas", up: migration_1 },
+            Migration { version: 2, name: "foto", up: migration_2 },
+            Migration { version: 3, name: "rota", up: migration_rota },
+        ];
+        let err = Db::open_with(path.clone(), &con_rota).err().expect("tenía que fallar");
+        assert!(format!("{err:#}").contains("migración 3"), "{err:#}");
+        // Como antes de abrirla: versión 0, sin la foto ni la columna a medias, con sus datos.
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 0);
+        let columnas: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('cameras')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!columnas.contains(&"a_medias".to_string()));
+        let n: i64 = conn.query_row("SELECT count(*) FROM camera_presets", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        drop(conn);
+        // La versión buena de la app la migra bien después.
+        assert!(Db::open(path).is_ok());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn la_copia_de_la_base_se_puede_abrir() {
+        let dir = carpeta("copia");
+        let db = Db::open(dir.join("paz-cams.db")).unwrap();
+        db.create_camera(camara("templo", "Templo")).unwrap();
+        let copia = dir.join("copia.db");
+        db.snapshot_to(&copia).unwrap();
+        // Otra vez sobre la misma (VACUUM INTO no sobrescribe solo).
+        db.snapshot_to(&copia).unwrap();
+        let otra = Db::open(copia).unwrap();
+        assert_eq!(otra.list_cameras().unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     fn camara(slug: &str, nombre: &str) -> Camera {

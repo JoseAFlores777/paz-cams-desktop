@@ -9,6 +9,7 @@ import type { Camera } from "../types";
 import { DiscoveryModal } from "./DiscoveryModal";
 import { Icon } from "./Icon";
 import { Modal } from "./Modal";
+import { UpdateSection } from "./UpdateSection";
 
 /** Lo de fábrica en las PTZOptics: casi nunca hay que tocarlo. */
 const blankCamera = (): Camera => ({
@@ -348,6 +349,7 @@ export function SettingsPage() {
       )}
 
       {cameras !== null && <BackupSection onImported={reload} />}
+      <UpdateSection />
       <AboutSection />
 
       {discovering && (

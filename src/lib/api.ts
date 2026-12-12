@@ -8,6 +8,9 @@ import type {
   FollowState,
   ImportResult,
   PtzDirection,
+  RestorePoint,
+  StartupNotice,
+  UpdateInfo,
 } from "../types";
 
 /** Cómo está una cámara: contesta, no contesta o no se mueve. */
@@ -124,4 +127,14 @@ export const api = {
 
   // Discovery
   discoverCameras: () => invoke<DiscoveredCamera[]>("discover_cameras"),
+
+  // Actualizaciones
+  checkUpdate: () => invoke<UpdateInfo>("check_update"),
+  /** Guarda un punto de restauración con `settings`, baja la versión nueva y
+   *  la instala: en Windows la app se cierra y vuelve a abrir. */
+  installUpdate: (settings: Record<string, string>) => invoke<void>("install_update", { settings }),
+  startupNotice: () => invoke<StartupNotice | null>("startup_notice"),
+  listRestorePoints: () => invoke<RestorePoint[]>("list_restore_points"),
+  /** Reinicia la app y vuelve la base a ese punto. */
+  restorePoint: (name: string) => invoke<void>("restore_point", { name }),
 };

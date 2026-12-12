@@ -157,6 +157,7 @@ kbd {
   .sidebar nav a { justify-content: center; padding: 10px 0; }
   .safe-shot { padding: var(--s3) 6px; }
   .safe-shot .safe-shot__btn { padding: 0; }
+  .sidebar a.new-version { justify-content: center; margin: var(--s3) 6px 0; padding: 8px 0; }
   /* Sin lugar en la barra: el aviso sale al lado. */
   .safe-shot__note {
     position: absolute;
@@ -733,6 +734,24 @@ kbd {
 .settings-section p { margin: 0; }
 .settings-section__actions { display: flex; gap: var(--s2); margin-top: var(--s1); }
 .settings-section.about { flex-direction: row; align-items: center; gap: var(--s3); }
+.update { display: flex; flex-direction: column; gap: var(--s2); }
+.update__notes {
+  margin: 0; max-height: 160px; overflow: auto; white-space: pre-wrap;
+  font-family: inherit; font-size: var(--fs-sm); color: var(--text-2);
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); padding: var(--s2);
+}
+.update__progress { display: flex; flex-direction: column; gap: var(--s1); }
+.update__progress progress { width: 100%; accent-color: var(--accent); }
+.update__points summary { cursor: pointer; color: var(--text-2); font-size: var(--fs-sm); }
+.update__points ul { list-style: none; margin: var(--s2) 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.update__points li { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); font-size: var(--fs-sm); }
+/* «Versión X» en la barra lateral, sobre «Toma segura». */
+.sidebar a.new-version {
+  display: flex; align-items: center; gap: var(--s2); margin: var(--s3) var(--s2) 0; padding: 8px 10px;
+  border-radius: var(--radius); font-size: var(--fs-sm); color: var(--brand); text-decoration: none;
+  background: rgba(var(--brand-rgb), 0.08); border: 1px solid rgba(var(--brand-rgb), 0.4);
+}
+.sidebar a.new-version:hover { background: rgba(var(--brand-rgb), 0.16); }
 .about__logo { width: 44px; height: 44px; flex: none; display: block; }
 .about__version { font-weight: 400; color: var(--text-3); }
 

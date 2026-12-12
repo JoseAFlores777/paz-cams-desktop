@@ -123,3 +123,35 @@ export interface FollowState {
   /** Por qué se dejó de seguir, cuando `state` es "idle". */
   reason: string | null;
 }
+
+/** La última versión publicada, comparada con esta (`check_update`). */
+export interface UpdateInfo {
+  current: string;
+  latest: string;
+  available: boolean;
+  can_install: boolean;
+  /** Por qué no se puede instalar desde la app, si hay versión nueva. */
+  why_not: string | null;
+  notes: string | null;
+  published_at: string | null;
+}
+
+/** Progreso de la descarga (evento "update-progress"). */
+export interface UpdateProgress {
+  downloaded: number;
+  total: number | null;
+}
+
+/** Una copia de la base guardada en `respaldos/`. */
+export interface RestorePoint {
+  name: string;
+  kind: "update" | "migration" | "restore" | "other";
+  /** "AAAA-MM-DD HH:MM", hora local. */
+  created: string;
+}
+
+/** Qué pasó al abrir la app (una sola vez). */
+export interface StartupNotice {
+  update: { ok: boolean; from: string; to: string; restore_point: string } | null;
+  restored: string | null;
+}

@@ -7,6 +7,7 @@ mod db;
 mod discovery;
 mod go2rtc;
 mod tracker;
+mod update;
 mod visca;
 mod visca_client;
 
@@ -22,6 +23,18 @@ const HISTORY_DAYS: i64 = 30;
 
 pub struct AppState {
     pub db: Db,
+    /// Carpeta de datos de la app (la base, `respaldos/`).
+    pub app_data: std::path::PathBuf,
+    /// Qué avisar al abrir (una vez): si se actualizó o se restauró algo.
+    pub notice: parking_lot::Mutex<Option<StartupNotice>>,
+}
+
+/// Lo que pasó al abrir, para avisarle al operador.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StartupNotice {
+    pub update: Option<update::UpdateOutcome>,
+    /// El punto de restauración al que se volvió.
+    pub restored: Option<String>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -34,6 +47,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_store::Builder::default().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             // DB en app data dir del SO
             let app_data = app
@@ -56,14 +70,52 @@ pub fn run() {
                 }
             }
 
-            let db = Db::open(db_path).expect("No se pudo abrir SQLite");
+            // Si se pidió volver a un punto de restauración, antes de abrir
+            // la base.
+            let restored = match update::apply_pending_restore(&app_data) {
+                Ok(r) => r,
+                Err(e) => {
+                    log::error!("No se pudo volver al punto de restauración: {:#}", e);
+                    None
+                }
+            };
+            let db = match Db::open(db_path) {
+                Ok(db) => db,
+                Err(e) => {
+                    // Una migración falló (la base quedó como estaba) o el
+                    // archivo está dañado: se avisa y se cierra, sin tocar
+                    // nada más.
+                    log::error!("No se pudo abrir la base: {:#}", e);
+                    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                    app.dialog()
+                        .message(format!(
+                            "No se pudo preparar la base de datos de esta versión.\n\n{e:#}\n\n\
+                             Sus cámaras y posiciones no se perdieron: la base quedó como estaba \
+                             y hay copias en la carpeta «{}» de {}. Instale la versión anterior \
+                             o avise a quien mantiene la app.",
+                            db::RESTORE_DIR,
+                            app_data.display()
+                        ))
+                        .title("El Calvario Studio")
+                        .kind(MessageDialogKind::Error)
+                        .show(|_| std::process::exit(1));
+                    return Ok(());
+                }
+            };
+            let outcome = update::finish_pending(&app_data, &update::current_version(app.handle()));
             // El historial dura 30 días: después se borra solo.
             match db.delete_events_before(chrono::Utc::now() - chrono::Duration::days(HISTORY_DAYS)) {
                 Ok(0) => {}
                 Ok(n) => log::info!("Historial: se borraron {} visitas de hace más de {} días", n, HISTORY_DAYS),
                 Err(e) => log::warn!("No se pudo limpiar el historial: {:#}", e),
             }
-            app.manage(AppState { db: db.clone() });
+            let notice = (outcome.is_some() || restored.is_some())
+                .then(|| StartupNotice { update: outcome, restored });
+            app.manage(AppState {
+                db: db.clone(),
+                app_data: app_data.clone(),
+                notice: parking_lot::Mutex::new(notice),
+            });
 
             let tracker = TrackerManager::new(app.handle().clone(), db.clone());
             app.manage(tracker.clone());
@@ -147,6 +199,11 @@ pub fn run() {
             commands::webrtc_offer,
             commands::list_events,
             commands::discover_cameras,
+            commands::check_update,
+            commands::install_update,
+            commands::startup_notice,
+            commands::list_restore_points,
+            commands::restore_point,
         ])
         .build(tauri::generate_context!())
         .expect("error al iniciar la aplicación")
@@ -162,7 +219,7 @@ pub fn run() {
 /// Detiene los seguimientos, los trackers y go2rtc. Se puede llamar más de
 /// una vez: al cerrar la ventana y otra vez al salir, la segunda no encuentra
 /// nada que detener.
-fn stop_sidecars(app: &tauri::AppHandle) {
+pub(crate) fn stop_sidecars(app: &tauri::AppHandle) {
     if let Some(auto) = app.try_state::<AutoTracker>() {
         let auto = (*auto).clone();
         tauri::async_runtime::block_on(async move {

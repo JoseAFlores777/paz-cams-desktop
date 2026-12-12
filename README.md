@@ -205,12 +205,36 @@ Baja lo que falte (go2rtc, el modelo, el detector; `DETECTOR=nuevo` lo recompila
 
 ### Publicar una versión
 
-1. Subir la versión en `package.json`, `src-tauri/Cargo.toml` y `src-tauri/tauri.conf.json` (la misma en los tres).
-2. `./scripts/build-mac.sh` en una Mac con chip Apple.
-3. Commit, y una etiqueta `v<versión>` empujada a GitHub: `git tag v0.2.0 && git push origin v0.2.0`. La etiqueta lanza el workflow de Windows, que compila el `.exe` y lo sube solo al release de esa etiqueta (~30 min).
-4. Crear el release con las notas y el `.pkg`: `gh release create v0.2.0 --title "El Calvario Studio 0.2.0" --notes-file <notas> src-tauri/target/release/bundle/pkg/*.pkg`. Si el workflow terminó antes, el release ya existe: `gh release upload v0.2.0 <pkg>` y `gh release edit v0.2.0 --notes-file <notas>`.
+Cada versión es una etiqueta de Git `vX.Y.Z` con su release en GitHub. Se usa versionado semántico: **X** cuando algo deja de funcionar como antes (por ejemplo, una copia de seguridad vieja ya no se puede cargar), **Y** con funciones nuevas, **Z** con arreglos. Las computadoras con la app instalada solo se actualizan a una versión **mayor** que la suya.
+
+1. Con todo en commit: `./scripts/nueva-version.sh 0.2.0`. Pone la versión en `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `Cargo.lock` y `src-tauri/tauri.conf.json`, hace el commit «Versión 0.2.0» y la etiqueta `v0.2.0`. Rechaza una versión que no sea `X.Y.Z` o que no sea mayor que la actual.
+2. `git push origin HEAD v0.2.0`. La etiqueta lanza el workflow de Windows (~30 min): revisa que la etiqueta y los tres archivos digan la misma versión, compila, sube `El-Calvario-Studio-0.2.0-windows.exe` al release (lo crea) y, si está configurada la firma, `latest.json`. Desde ahí las apps de Windows ofrecen actualizarse.
+3. Notas y Mac: `./scripts/build-mac.sh` en una Mac con chip Apple, y `gh release upload v0.2.0 src-tauri/target/release/bundle/pkg/*.pkg` y `gh release edit v0.2.0 --notes-file <notas>`. Las notas salen en la app al ofrecer la versión.
 
 Si el workflow de Windows falla, se corrige y se vuelve a lanzar a mano (*Actions → Windows → Run workflow*) llenando `release` con la etiqueta.
+
+## Actualizaciones
+
+La app de Windows se actualiza sola a la última versión publicada:
+
+- **Al abrir** (a los pocos segundos) pregunta a GitHub cuál es el último release. Si es más nuevo, aparece **«Versión X»** en la barra lateral. En **Cámaras → Actualizaciones** están las notas y el botón **«Descargar e instalar»**.
+- **Al instalar**, antes de nada guarda un **punto de restauración** en `%APPDATA%\hn.pazopticas.cams\respaldos\`: una copia de la base (`.db`: cámaras, posiciones, historial) y una copia de seguridad (`.json`, la misma de «Guardar copia», con contraseñas y los ajustes de este equipo). Baja el instalador y verifica su firma; recién entonces detiene el video y el detector, y la app se cierra, se instala sola (sin preguntas) y se vuelve a abrir. Al abrir avisa si se actualizó o si no se completó. Si la descarga falla, nada cambió.
+- **Migraciones**: la estructura de la base se cambia con migraciones numeradas (`MIGRATIONS` en `src-tauri/src/db.rs`; `PRAGMA user_version` dice hasta cuál llegó). Al abrir, la versión nueva corre las que falten, cada una en su transacción. Antes copia la base en `respaldos\antes-de-migrar-…`. Si una falla, la base vuelve a como estaba y la app lo dice y se cierra, sin tocar nada: se instala la versión anterior y no se perdió nada.
+- **Volver atrás**: en **Cámaras → Actualizaciones → Puntos de restauración**, «Volver a esta» reinicia la app con la base de ese momento. La de ahora se guarda como otro punto. Se guardan los 10 más nuevos. El `.json` también se puede cargar con «Cargar copia…».
+- Los ajustes de este equipo (plano seguro, modo Suave, cuadro guía, la grilla) viven en el WebView y la actualización no los toca.
+
+En Mac la app avisa que hay versión nueva, pero se instala con el `.pkg` como siempre.
+
+### Configurar la firma y el acceso (una vez)
+
+El plugin de actualizaciones de Tauri solo instala lo que está firmado con la clave del proyecto. En **Settings → Secrets and variables → Actions** del repo:
+
+1. Generar la clave en tu computadora (no en el repo): `npx tauri signer generate -w ~/.tauri/el-calvario-studio.key`. Guarda la clave privada y su contraseña en un lugar seguro: sin ellas, las apps instaladas no aceptan versiones nuevas y habría que reinstalar a mano.
+2. Secrets `TAURI_SIGNING_PRIVATE_KEY` (el contenido de `el-calvario-studio.key`) y `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+3. Variable `UPDATER_PUBKEY`: el contenido de `el-calvario-studio.key.pub`. Se compila dentro de la app.
+4. Si el repo sigue privado: secret `UPDATE_READ_TOKEN`, un *fine-grained token* con acceso **solo a este repo** y solo **Contents: Read-only**. Se compila dentro de la app para bajar las versiones; quien tenga el instalador lo puede sacar, y con él leer el código. Sin token, la app solo encuentra versiones si los releases son públicos.
+
+Las apps compiladas antes de esto (0.1.0) no se actualizan solas: la primera versión con actualizaciones se instala a mano, encima, como siempre. Si falta la firma, el workflow compila igual, pero sin `latest.json`: la app avisa de la versión nueva y dice que se instale a mano.
 
 ### 6. Compilar en Windows
 
