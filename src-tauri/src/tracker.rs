@@ -51,6 +51,9 @@ pub enum TrackerMessage {
         /// Dónde corre la detección: "mps" (GPU de Apple), "cuda" o "cpu".
         #[serde(default)]
         device: Option<String>,
+        /// El nombre de la tarjeta NVIDIA, si detecta con ella.
+        #[serde(default)]
+        gpu: Option<String>,
     },
     /// Todo lo que se ve en un cuadro. Llega en cada cuadro analizado,
     /// aunque venga vacío.
@@ -124,6 +127,14 @@ const TRACKER_EXE: &str = "detector/tracker";
 /// Cada cuánto como mínimo se le mandan las cajas a la interfaz (~15 por s).
 const UI_TRACKS_EVERY: Duration = Duration::from_millis(66);
 
+/// Dónde corre la detección: `device` es "mps", "cuda" o "cpu"; `gpu`, el
+/// nombre de la tarjeta NVIDIA.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TrackerDevice {
+    pub device: Option<String>,
+    pub gpu: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct TrackerManager {
     inner: Arc<Mutex<Inner>>,
@@ -134,6 +145,9 @@ pub struct TrackerManager {
 struct Inner {
     /// camera.id -> CommandChild (de tauri-plugin-shell)
     processes: HashMap<String, CommandChild>,
+    /// camera.id -> dónde detecta su detector (llega con "started"), para
+    /// mostrarlo al abrir la cámara con el detector ya prendido.
+    devices: HashMap<String, TrackerDevice>,
     /// canal interno para distribución
     bus: broadcast::Sender<TrackerMessage>,
 }
@@ -144,6 +158,7 @@ impl TrackerManager {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 processes: HashMap::new(),
+                devices: HashMap::new(),
                 bus: tx,
             })),
             db,
@@ -354,6 +369,22 @@ impl TrackerManager {
                                         }, chrono::Duration::seconds(VISIT_GAP_SECS));
                                     }
                                 }
+                                match &msg {
+                                    TrackerMessage::Started { device, gpu, .. } => {
+                                        inner.lock().devices.insert(
+                                            id.clone(),
+                                            TrackerDevice { device: device.clone(), gpu: gpu.clone() },
+                                        );
+                                    }
+                                    // Si la tarjeta falla, sigue con el procesador.
+                                    TrackerMessage::Error { message, .. } if message.contains("Falló la GPU") => {
+                                        inner.lock().devices.insert(
+                                            id.clone(),
+                                            TrackerDevice { device: Some("cpu".into()), gpu: None },
+                                        );
+                                    }
+                                    _ => {}
+                                }
                                 publish(msg);
                             }
                             Err(e) => {
@@ -418,6 +449,15 @@ impl TrackerManager {
 
     pub fn is_running(&self, camera_id: &str) -> bool {
         self.inner.lock().processes.contains_key(camera_id)
+    }
+
+    /// Dónde detecta el detector de esta cámara, si está prendido y ya lo dijo.
+    pub fn device(&self, camera_id: &str) -> Option<TrackerDevice> {
+        let inner = self.inner.lock();
+        if !inner.processes.contains_key(camera_id) {
+            return None;
+        }
+        inner.devices.get(camera_id).cloned()
     }
 }
 

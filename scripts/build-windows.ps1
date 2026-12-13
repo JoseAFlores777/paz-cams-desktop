@@ -13,7 +13,9 @@
 param(
   [string]$Python = "python",
   [string]$TorchIndexUrl = "",
-  [string]$Bundles = "nsis,msi"
+  [string]$Bundles = "nsis,msi",
+  # El instalador con GPU (tarjetas NVIDIA): ver sidecar\tracker\build.ps1.
+  [switch]$Gpu
 )
 
 $ErrorActionPreference = "Stop"
@@ -45,7 +47,17 @@ Invoke-Checked { & (Join-Path $PSScriptRoot "fetch-go2rtc.ps1") } "fetch-go2rtc.
 Invoke-Checked { & (Join-Path $PSScriptRoot "fetch-model.ps1") } "fetch-model.ps1"
 
 Write-Host "==> Detector"
-& (Join-Path $Root "src-tauri\sidecar\tracker\build.ps1") -Python $Python -TorchIndexUrl $TorchIndexUrl
+& (Join-Path $Root "src-tauri\sidecar\tracker\build.ps1") -Python $Python -TorchIndexUrl $TorchIndexUrl -Gpu:$Gpu
+if (-not $?) { throw "Falló el detector" }
+
+# La app con GPU se actualiza con latest-gpu.json (update.rs): así sigue en
+# la versión con GPU.
+if ($Gpu) { $env:EL_CALVARIO_UPDATE_MANIFEST = "latest-gpu.json" } else { Remove-Item Env:EL_CALVARIO_UPDATE_MANIFEST -ErrorAction SilentlyContinue }
+
+# El instalador con GPU usa otra plantilla (installer\installer-gpu.nsi):
+# pesa más de 2 GB sin comprimir.
+$GpuConfig = @()
+if ($Gpu) { $GpuConfig = @("--config", (Join-Path $Root "src-tauri\tauri.gpu.conf.json")) }
 
 Write-Host "==> Interfaz y app"
 Invoke-Checked { npm ci } "npm ci"
@@ -65,9 +77,9 @@ if ($env:TAURI_SIGNING_PRIVATE_KEY) {
     bundle  = @{ createUpdaterArtifacts = $true }
     plugins = @{ updater = @{ pubkey = $env:EL_CALVARIO_UPDATER_PUBKEY.Trim() } }
   } | ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii $UpdaterConfig
-  Invoke-Checked { npx tauri build --bundles $Bundles --config $UpdaterConfig } "tauri build"
+  Invoke-Checked { npx tauri build --bundles $Bundles --config $UpdaterConfig @GpuConfig } "tauri build"
 } else {
-  Invoke-Checked { npx tauri build --bundles $Bundles } "tauri build"
+  Invoke-Checked { npx tauri build --bundles $Bundles @GpuConfig } "tauri build"
 }
 
 Write-Host ""

@@ -198,6 +198,7 @@ pub fn run() {
             commands::start_tracker,
             commands::stop_tracker,
             commands::is_tracker_running,
+            commands::tracker_device,
             commands::follow_target,
             commands::follow_group,
             commands::set_follow_guide,

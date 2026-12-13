@@ -396,16 +396,75 @@ def look_of(frame, x1: float, y1: float, x2: float, y2: float, person: bool) -> 
     return [round(float(v), 3) for v in hist / total]
 
 
-def pick_device(requested: str) -> str:
+def cudnn_without_convolutions() -> None:
+    """El instalador con GPU no trae las partes de cuDNN para convoluciones
+    (pesan casi 1 GB y el instalador no pasa de 2 GB). Sin ellas hay que
+    apagar cuDNN, y torch hace las convoluciones con CUDA solo."""
+    import os
+
+    import torch  # type: ignore
+
+    lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+    if os.path.isdir(lib) and not any(n.startswith("cudnn_ops") for n in os.listdir(lib)):
+        torch.backends.cudnn.enabled = False
+
+
+def cuda_problem() -> Optional[str]:
+    """Por qué la tarjeta NVIDIA no sirve para detectar, o None si sirve.
+    torch.cuda.is_available() dice que sí aunque el torch empaquetado no
+    traiga código para esa tarjeta (pasa con las viejas, como la GTX 1050):
+    el fallo llega recién en el primer cuadro. Aquí se prueba antes con lo
+    mismo que usa YOLO: una cuenta en la tarjeta y el nms de torchvision."""
+    try:
+        import torch  # type: ignore
+        import torchvision  # type: ignore
+
+        cudnn_without_convolutions()
+        boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0], [1.0, 1.0, 11.0, 11.0]], device="cuda")
+        keep = torchvision.ops.nms(boxes, torch.tensor([0.9, 0.8], device="cuda"), 0.5)
+        (boxes * 2).sum().item()
+        keep.cpu()
+        # Una convolución, como las de YOLO.
+        x = torch.ones((1, 3, 32, 32), device="cuda")
+        w = torch.ones((4, 3, 3, 3), device="cuda")
+        torch.nn.functional.conv2d(x, w, padding=1).sum().item()
+        return None
+    except Exception as e:  # noqa: BLE001
+        return str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+
+
+def pick_device(requested: str, slug: Optional[str] = None) -> str:
     if requested != "auto":
+        if requested.startswith("cuda"):
+            try:
+                cudnn_without_convolutions()
+            except Exception:  # noqa: BLE001
+                pass
         return requested
     import torch  # type: ignore
 
     if torch.backends.mps.is_available():
         return "mps"
     if torch.cuda.is_available():
-        return "cuda"
+        problem = cuda_problem()
+        if problem is None:
+            return "cuda"
+        if slug is not None:
+            name = torch.cuda.get_device_name(0)
+            emit_error(slug, f"Falló la GPU ({name}), sigo con la CPU: {problem}")
     return "cpu"
+
+
+def device_name(device: str) -> Optional[str]:
+    """El nombre de la tarjeta que se usa, para mostrarlo en la app."""
+    if device != "cuda":
+        return None
+    try:
+        import torch  # type: ignore
+
+        return torch.cuda.get_device_name(0)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def self_check(model, tracker_cfg: str, class_ids: list[int], device: str) -> int:  # type: ignore[no-untyped-def]
@@ -584,7 +643,7 @@ def main() -> int:
     reader.start()
     last_snapshot = 0.0
 
-    device = pick_device(args.device)
+    device = pick_device(args.device, slug)
     started = False
     seen: dict[str, SeenLabel] = {}
     # Números ya vistos alguna vez con --conf: cuándo se vieron por última vez.
@@ -619,7 +678,7 @@ def main() -> int:
             continue
 
         if not started:
-            emit({"type": "started", "camera_slug": slug, "device": device})
+            emit({"type": "started", "camera_slug": slug, "device": device, "gpu": device_name(device)})
             started = True
 
         h, w = frame.shape[:2]

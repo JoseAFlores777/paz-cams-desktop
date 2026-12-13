@@ -90,7 +90,7 @@ export interface TrackObject {
 }
 
 export type TrackerMessage =
-  | { type: "started"; camera_slug: string; device?: string | null }
+  | { type: "started"; camera_slug: string; device?: string | null; gpu?: string | null }
   | { type: "tracks"; camera_slug: string; objects: TrackObject[] }
   | {
       type: "detection";

@@ -79,6 +79,8 @@ export const api = {
     invoke<void>("stop_tracker", { cameraId: camera_id }),
   isTrackerRunning: (camera_id: string) =>
     invoke<boolean>("is_tracker_running", { cameraId: camera_id }),
+  trackerDevice: (camera_id: string) =>
+    invoke<{ device: string | null; gpu: string | null } | null>("tracker_device", { cameraId: camera_id }),
 
   // Seguir con un clic
   followTarget: (
