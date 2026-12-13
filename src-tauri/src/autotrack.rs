@@ -465,6 +465,62 @@ enum Sent {
     Stopped,
 }
 
+/// Cuánto más ancha que de costumbre (para su alto) tiene que verse la caja
+/// para suponer que estiró un brazo.
+const ARM_WIDER: f32 = 1.3;
+/// Qué parte de cada cuadro sin brazo estirado entra en su ancho de
+/// costumbre.
+const BODY_LEARN: f32 = 0.1;
+
+/// La silueta de la persona sin los brazos. José, 2026-12-13: "aún miro que
+/// es brusco el movimiento de seguimiento". Quien predica hace ademanes: al
+/// estirar un brazo la caja del detector crece de ese lado y su centro se
+/// corre, aunque la persona no se movió. En simulación, quieto y con
+/// ademanes cada 3 s, la cámara arrancaba y paraba 12 a 16 veces en 18 s.
+/// Se aprende su ancho de costumbre en proporción a su alto (así no cambia
+/// con el zoom ni si se acerca), y si la caja se ve bastante más ancha se
+/// apunta desde el borde que no se movió.
+#[derive(Debug, Default, Clone, Copy)]
+struct Body {
+    /// Ancho entre alto de costumbre (en el cuadro), si ya se vio.
+    aspect: Option<f32>,
+    /// Si ahora tiene un brazo estirado: hacia la derecha o no.
+    arm: Option<bool>,
+}
+
+impl Body {
+    fn update(&mut self, before: BBox, now: BBox) {
+        if now.h <= 0.0 {
+            return;
+        }
+        let ratio = now.w / now.h;
+        let usual = *self.aspect.get_or_insert(ratio);
+        if ratio <= usual * ARM_WIDER {
+            self.arm = None;
+            self.aspect = Some(usual + (ratio - usual) * BODY_LEARN);
+            return;
+        }
+        // Al ensancharse, el brazo está del lado del borde que más se corrió.
+        if self.arm.is_none() {
+            let left = (now.x - before.x).abs();
+            let right = (now.x + now.w - before.x - before.w).abs();
+            self.arm = Some(right > left);
+        }
+    }
+
+    /// Dónde está en x: el centro de la caja, o el de su silueta medida desde
+    /// el borde sin brazo.
+    fn center_x(&self, b: BBox) -> f32 {
+        match (self.arm, self.aspect) {
+            (Some(right), Some(aspect)) => {
+                let half = (aspect * b.h).min(b.w) / 2.0;
+                if right { b.x + half } else { b.x + b.w - half }
+            }
+            _ => b.x + b.w / 2.0,
+        }
+    }
+}
+
 /// Seguimiento de una persona en una cámara.
 #[derive(Debug)]
 pub struct Follow {
@@ -502,6 +558,9 @@ pub struct Follow {
     /// Los últimos cuadros de la persona: (cuándo se tomó, dónde estaba el
     /// punto de mira en x, en y), para estimar hacia dónde camina.
     samples: Vec<(Instant, f32, f32)>,
+    /// Su silueta sin brazos estirados, para que un ademán no mueva la
+    /// cámara (ver `Body`).
+    body: Body,
     /// La velocidad que llevaba antes de dejar de verse: vale mientras no
     /// haya cuadros nuevos suficientes para estimarla (si no, al volver a
     /// verla la cámara la creería quieta y se detendría).
@@ -786,6 +845,7 @@ impl Follow {
             centering: [Some(Centering::START); 2],
             walking: [false; 2],
             samples: Vec::new(),
+            body: Body::default(),
             velocity_before: None,
             pace_before: None,
             search: Search::No,
@@ -1055,6 +1115,7 @@ impl Follow {
             return step;
         };
 
+        self.body.update(self.last_box, BBox::of(target));
         self.last_box = BBox::of(target);
         self.last_seen = now;
         self.search = Search::No;
@@ -1214,6 +1275,7 @@ impl Follow {
     fn reattach(&mut self, o: &TrackObject, objects: &[TrackObject], now: Instant, step: &mut Step) {
         self.target_id = o.id;
         self.id_since = now;
+        self.body.arm = None;
         self.last_box = BBox::of(o);
         self.last_seen = now;
         self.phase = Phase::Following;
@@ -1770,8 +1832,10 @@ impl Follow {
     /// persona, el centro de un objeto.
     fn aim_point(&self) -> (f32, f32) {
         let b = self.last_box;
-        let aim_y = if self.label == "person" { PERSON_AIM_Y } else { 0.5 };
-        (b.x + b.w / 2.0, b.y + b.h * aim_y)
+        if self.label != "person" {
+            return (b.x + b.w / 2.0, b.y + b.h / 2.0);
+        }
+        (self.body.center_x(b), b.y + b.h * PERSON_AIM_Y)
     }
 
     fn add_sample(&mut self, now: Instant) {
@@ -4498,6 +4562,9 @@ mod tests {
         /// Entre estos milisegundos alguien la tapa: no se ve en ninguna
         /// parte.
         hidden: Option<(u64, u64)>,
+        /// Ademanes: en estos milisegundos estira un brazo hacia la derecha
+        /// (positivo) o la izquierda, y la caja crece de ese lado ese ancho.
+        arm: Option<fn(u64) -> f32>,
     }
 
     /// Como `simulate_with`, con lo que pasa en la escena.
@@ -4556,7 +4623,15 @@ mod tests {
                 id += 1;
             }
             hidden = !visible;
-            let objs = if visible { vec![person(id, x, 0.5)] } else { vec![] };
+            let mut body = person(id, x, 0.5);
+            if let Some(arm) = scene.arm {
+                let reach = arm(seen);
+                body.w += reach.abs();
+                if reach < 0.0 {
+                    body.x += reach;
+                }
+            }
+            let objs = if visible { vec![body] } else { vec![] };
             let now = t0 + Duration::from_millis(t);
             if sim.lost_at.is_some() {
                 continue;
@@ -4934,7 +5009,7 @@ mod tests {
         for renumber in [false, true] {
             for paso in [0.6, 0.8, 1.0] {
                 for zoom in ZOOMS.into_iter().filter(|z| paso < 1.0 || *z > 0) {
-                    let scene = Scene { renumber, hidden: None };
+                    let scene = Scene { renumber, hidden: None, arm: None };
                     let sim = simulate_scene(zoom, MEASURED, 14, Guide::default(), scene, walk(zoom, paso, 3.0));
                     let what = format!("paso {paso} zoom {zoom:#06x} número nuevo {renumber}");
                     assert_eq!(sim.lost_at, None, "{what}: {:?}", sim.commands);
@@ -4971,7 +5046,7 @@ mod tests {
             for ratio in [1.0, 1.4] {
                 for zoom in ZOOMS {
                     let k = image_per_unit(zoom) * ratio;
-                    let scene = Scene { renumber: false, hidden: Some((600, 2600)) };
+                    let scene = Scene { renumber: false, hidden: Some((600, 2600)), arm: None };
                     let cam = Cam { ratio, ..MEASURED };
                     let sim = simulate_scene(zoom, cam, 10, Guide::default(), scene, move |_| (x - 0.5) / k);
                     let what = format!("en {x} zoom {zoom:#06x} x{ratio}");
@@ -5025,7 +5100,7 @@ mod tests {
         // arrancaba de golpe para alcanzarla.
         for renumber in [false, true] {
             for (zoom, paso) in [(0x1072u16, 0.5f32), (0x2000, 0.3), (0x3000, 0.2)] {
-                let scene = Scene { renumber, hidden: Some((3000, 3500)) };
+                let scene = Scene { renumber, hidden: Some((3000, 3500)), arm: None };
                 let sim = simulate_scene(zoom, MEASURED, 14, Guide::default(), scene, walk(zoom, paso, 6.0));
                 let what = format!("zoom {zoom:#06x} paso {paso} número nuevo {renumber}");
                 let paradas = sim.speeds[2500..7000].windows(2).filter(|w| w[0] != 0.0 && w[1] == 0.0).count();
@@ -5039,7 +5114,7 @@ mod tests {
         // Si se detiene mientras no se ve, la cámara se pasa un poco y
         // vuelve, sin perderla.
         for zoom in ZOOMS {
-            let scene = Scene { renumber: true, hidden: Some((3000, 3600)) };
+            let scene = Scene { renumber: true, hidden: Some((3000, 3600)), arm: None };
             let sim = simulate_scene(zoom, MEASURED, 12, Guide::default(), scene, walk(zoom, 0.3, 2.3));
             let what = format!("se detiene tapada, zoom {zoom:#06x}");
             assert_eq!(sim.lost_at, None, "{what}");
@@ -5048,4 +5123,48 @@ mod tests {
             assert!(sim.reversals() <= 1, "{what}: {:?}", sim.commands);
         }
     }
+
+    /// Quien predica quieto y hace ademanes: cada 3 s estira el brazo 1.5 s,
+    /// una vez a cada lado. La caja crece de ese lado; la persona no se movió.
+    fn ademanes(t: u64) -> f32 {
+        let (n, en) = (t / 3000, t % 3000);
+        if t < 2000 || en >= 1500 {
+            0.0
+        } else if n % 2 == 0 {
+            0.2
+        } else {
+            -0.2
+        }
+    }
+
+    #[test]
+    fn los_ademanes_no_mueven_la_camara() {
+        // Sin `Body` mandaba 33 a 53 órdenes y arrancaba 12 a 16 veces.
+        for zoom in ZOOMS {
+            for x in [0.0f32, 0.05, -0.08] {
+                let k = image_per_unit(zoom);
+                let scene = Scene { arm: Some(ademanes), ..Scene::default() };
+                let sim = simulate_scene(zoom, MEASURED, 20, Guide::default(), scene, move |_| x / k);
+                let after = sim.commands.iter().filter(|(t, _)| *t >= 2000).count();
+                assert!(after <= 4, "zoom {zoom:#06x} a {x}: {:?}", sim.commands);
+                assert!(sim.final_error().abs() < NEAR_CENTER + 0.02, "zoom {zoom:#06x} a {x}: {}", sim.final_error());
+            }
+        }
+    }
+
+    #[test]
+    fn con_un_brazo_estirado_sigue_a_quien_camina() {
+        // Camina con el brazo estirado todo el tiempo: no se pierde ni queda
+        // corrida la silueta.
+        fn siempre(t: u64) -> f32 {
+            if t < 1500 { 0.0 } else { 0.15 }
+        }
+        for zoom in ZOOMS {
+            let scene = Scene { arm: Some(siempre), ..Scene::default() };
+            let sim = simulate_scene(zoom, MEASURED, 12, Guide::default(), scene, walk(zoom, 0.2, 6.0));
+            assert!(sim.lost_at.is_none(), "zoom {zoom:#06x}");
+            assert!(sim.final_error().abs() < NEAR_CENTER + 0.02, "zoom {zoom:#06x}: {}", sim.final_error());
+        }
+    }
+
 }
