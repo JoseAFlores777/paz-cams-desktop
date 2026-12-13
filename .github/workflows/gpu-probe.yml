@@ -1,0 +1,36 @@
+name: Probar torch con CUDA
+# Temporal (rama version-gpu): cuánto pesa torch con CUDA y qué se puede
+# quitar sin que deje de importarse.
+on:
+  push:
+    branches: [version-gpu]
+    paths: [".github/workflows/gpu-probe.yml"]
+jobs:
+  probar:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tamaños
+        shell: pwsh
+        run: |
+          python -m pip install -q torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cu126
+          $lib = python -c "import os, torch; print(os.path.join(os.path.dirname(torch.__file__), 'lib'))"
+          $all = Get-ChildItem $lib -File | Sort-Object Length -Descending
+          "{0:N0} MB en torch\lib" -f (($all | Measure-Object Length -Sum).Sum / 1MB)
+          $all | Select-Object -First 40 | ForEach-Object { "{0,8:N0} MB  {1}" -f ($_.Length / 1MB), $_.Name }
+          $site = python -c "import site; print(site.getsitepackages()[-1])"
+          "{0:N0} MB en site-packages" -f ((Get-ChildItem $site -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
+          # Qué carga torch_cuda.dll al importarse (dependencias directas).
+          python -m pip install -q pefile
+          python -c "import pefile,sys; p=pefile.PE(sys.argv[1]); print('torch_cuda importa:', sorted(e.dll.decode() for e in p.DIRECTORY_ENTRY_IMPORT))" "$lib\torch_cuda.dll"
+          python -c "import pefile,sys; p=pefile.PE(sys.argv[1]); print('cudnn64_9 importa:', sorted(e.dll.decode() for e in p.DIRECTORY_ENTRY_IMPORT))" (Get-ChildItem $lib -Filter 'cudnn64_*.dll').FullName
+      - name: Quitar y volver a importar
+        shell: pwsh
+        run: |
+          $lib = python -c "import os, torch; print(os.path.join(os.path.dirname(torch.__file__), 'lib'))"
+          $quitar = @('cudnn_adv*', 'cudnn_engines_runtime_compiled*', 'cusolverMg*', 'cupti*', 'nvperf*', 'caffe2_nvrtc*', 'dnnl.lib', '*.lib')
+          foreach ($q in $quitar) { Get-ChildItem $lib -Filter $q | ForEach-Object { "quito $($_.Name) ({0:N0} MB)" -f ($_.Length/1MB); Remove-Item $_.FullName } }
+          python -c "import torch, torchvision; print('importa bien', torch.__version__, torch.cuda.is_available())"
+          "{0:N0} MB en torch\lib después" -f ((Get-ChildItem $lib -File | Measure-Object Length -Sum).Sum / 1MB)
