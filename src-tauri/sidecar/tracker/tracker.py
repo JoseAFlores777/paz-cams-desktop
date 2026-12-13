@@ -396,6 +396,19 @@ def look_of(frame, x1: float, y1: float, x2: float, y2: float, person: bool) -> 
     return [round(float(v), 3) for v in hist / total]
 
 
+def cudnn_without_convolutions() -> None:
+    """El instalador con GPU no trae las partes de cuDNN para convoluciones
+    (pesan casi 1 GB y el instalador no pasa de 2 GB). Sin ellas hay que
+    apagar cuDNN, y torch hace las convoluciones con CUDA solo."""
+    import os
+
+    import torch  # type: ignore
+
+    lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+    if os.path.isdir(lib) and not any(n.startswith("cudnn_ops") for n in os.listdir(lib)):
+        torch.backends.cudnn.enabled = False
+
+
 def cuda_problem() -> Optional[str]:
     """Por qué la tarjeta NVIDIA no sirve para detectar, o None si sirve.
     torch.cuda.is_available() dice que sí aunque el torch empaquetado no
@@ -406,10 +419,15 @@ def cuda_problem() -> Optional[str]:
         import torch  # type: ignore
         import torchvision  # type: ignore
 
+        cudnn_without_convolutions()
         boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0], [1.0, 1.0, 11.0, 11.0]], device="cuda")
         keep = torchvision.ops.nms(boxes, torch.tensor([0.9, 0.8], device="cuda"), 0.5)
         (boxes * 2).sum().item()
         keep.cpu()
+        # Una convolución, como las de YOLO.
+        x = torch.ones((1, 3, 32, 32), device="cuda")
+        w = torch.ones((4, 3, 3, 3), device="cuda")
+        torch.nn.functional.conv2d(x, w, padding=1).sum().item()
         return None
     except Exception as e:  # noqa: BLE001
         return str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
@@ -417,6 +435,11 @@ def cuda_problem() -> Optional[str]:
 
 def pick_device(requested: str, slug: Optional[str] = None) -> str:
     if requested != "auto":
+        if requested.startswith("cuda"):
+            try:
+                cudnn_without_convolutions()
+            except Exception:  # noqa: BLE001
+                pass
         return requested
     import torch  # type: ignore
 

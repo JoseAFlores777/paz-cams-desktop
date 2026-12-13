@@ -111,6 +111,25 @@ try {
   if (Test-Path $Dist) { Remove-Item -Recurse -Force $Dist }
   Move-Item -Path (Join-Path $PSScriptRoot "dist\tracker") -Destination $Dist
 
+  if ($Gpu) {
+    # Con todo torch+CUDA el instalador pasa de 2 GB, el máximo de NSIS. Se
+    # quita lo que el detector no usa: cuDNN para convoluciones (tracker.py
+    # lo apaga si falta; las convoluciones van por CUDA sin cuDNN), la
+    # versión multi-GPU de cusolver y las .lib para compilar. Se dejan
+    # cudnn64_9 (lo pide torch_cuda), cudnn_graph, cupti y nvperf: sin
+    # alguno de ellos torch no carga.
+    $Lib = Join-Path $Dist "_internal\torch\lib"
+    $Quitar = @("cudnn_engines_precompiled64_9.dll", "cudnn_adv64_9.dll", "cudnn_ops64_9.dll",
+                "cudnn_heuristic64_9.dll", "cudnn_cnn64_9.dll", "cusolverMg64_11.dll")
+    foreach ($f in $Quitar) { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Lib $f) }
+    Get-ChildItem $Lib -Filter *.lib | Remove-Item -Force
+    $Archivos = Get-ChildItem $Dist -Recurse -File
+    $Total = ($Archivos | Measure-Object Length -Sum).Sum
+    Write-Host ("    detector con GPU: {0:N0} MB" -f ($Total / 1MB))
+    $Archivos | Sort-Object Length -Descending | Select-Object -First 12 |
+      ForEach-Object { Write-Host ("      {0,6:N0} MB  {1}" -f ($_.Length / 1MB), $_.Name) }
+  }
+
   Write-Host "==> Probando el detector empaquetado"
   $Model = Join-Path $PSScriptRoot "..\yolov8n.pt"
   if (Test-Path $Model) {

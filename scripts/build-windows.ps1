@@ -54,6 +54,11 @@ if (-not $?) { throw "Falló el detector" }
 # la versión con GPU.
 if ($Gpu) { $env:EL_CALVARIO_UPDATE_MANIFEST = "latest-gpu.json" } else { Remove-Item Env:EL_CALVARIO_UPDATE_MANIFEST -ErrorAction SilentlyContinue }
 
+# El instalador con GPU usa otra plantilla (installer\installer-gpu.nsi):
+# pesa más de 2 GB sin comprimir.
+$GpuConfig = @()
+if ($Gpu) { $GpuConfig = @("--config", (Join-Path $Root "src-tauri\tauri.gpu.conf.json")) }
+
 Write-Host "==> Interfaz y app"
 Invoke-Checked { npm ci } "npm ci"
 # Con la clave privada de firma, además el instalador firmado para que la app
@@ -72,9 +77,9 @@ if ($env:TAURI_SIGNING_PRIVATE_KEY) {
     bundle  = @{ createUpdaterArtifacts = $true }
     plugins = @{ updater = @{ pubkey = $env:EL_CALVARIO_UPDATER_PUBKEY.Trim() } }
   } | ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii $UpdaterConfig
-  Invoke-Checked { npx tauri build --bundles $Bundles --config $UpdaterConfig } "tauri build"
+  Invoke-Checked { npx tauri build --bundles $Bundles --config $UpdaterConfig @GpuConfig } "tauri build"
 } else {
-  Invoke-Checked { npx tauri build --bundles $Bundles } "tauri build"
+  Invoke-Checked { npx tauri build --bundles $Bundles @GpuConfig } "tauri build"
 }
 
 Write-Host ""
