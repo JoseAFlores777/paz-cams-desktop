@@ -202,6 +202,7 @@ pub fn run() {
             commands::follow_group,
             commands::set_follow_guide,
             commands::set_follow_lost_preset,
+            commands::set_follow_lost_after,
             commands::release_target,
             commands::get_follow_state,
             commands::get_overview,

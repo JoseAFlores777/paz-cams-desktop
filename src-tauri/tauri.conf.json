@@ -75,6 +75,7 @@
         "languages": ["Spanish"],
         "displayLanguageSelector": false,
         "installMode": "currentUser",
+        "installerHooks": "installer/hooks.nsh",
         "installerIcon": "icons/icon.ico",
         "sidebarImage": "installer/windows-sidebar.bmp",
         "headerImage": "installer/windows-header.bmp"

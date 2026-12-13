@@ -2,7 +2,15 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { api } from "../lib/api";
 import { labelOf } from "../lib/labels";
-import { MOD_KEY, gentleKey, guideKey, safePresetKey } from "../lib/settings";
+import {
+  LOST_AFTER_CHOICES,
+  MOD_KEY,
+  gentleKey,
+  guideKey,
+  lostAfterKey,
+  readLostAfter,
+  safePresetKey,
+} from "../lib/settings";
 import type {
   Camera,
   CameraPreset,
@@ -32,6 +40,17 @@ function useSafePreset(cameraId: string) {
     setValue(v);
     if (v === null) localStorage.removeItem(key);
     else localStorage.setItem(key, String(v));
+  };
+  return [value, save] as const;
+}
+
+/** Segundos sin ver a quien sigue antes del plano seguro (ver
+ *  `lostAfterKey`), por cámara en este equipo. */
+function useLostAfter(cameraId: string) {
+  const [value, setValue] = useState(() => readLostAfter(cameraId));
+  const save = (v: number) => {
+    setValue(v);
+    localStorage.setItem(lostAfterKey(cameraId), String(v));
   };
   return [value, save] as const;
 }
@@ -75,6 +94,25 @@ function useFollowGuide(cameraId: string) {
  *  persona, el centro de un objeto (como `aim_point` en `autotrack.rs`). */
 function aimPoint(o: TrackObject) {
   return { x: o.x + o.w / 2, y: o.y + o.h * (o.label === "person" ? 0.3 : 0.5) };
+}
+
+/** La persona que la cámara tiene centrada en el cuadro guía, si se sabe
+ *  cuál es (como `pick_near` en `overview.rs`: a menos de 0.3 del centro, y
+ *  si hay otra cerca, la otra 0.1 más lejos). */
+function centeredPerson(objects: TrackObject[], guide: FollowGuide): TrackObject | null {
+  const cx = guide.x + guide.w / 2;
+  const cy = guide.y + guide.h / 2;
+  const near = objects
+    .filter((o) => o.label === "person" && o.h >= 0.06)
+    .map((o) => {
+      const p = aimPoint(o);
+      return { o, d: Math.hypot(p.x - cx, p.y - cy) };
+    })
+    .filter((n) => n.d <= 0.3)
+    .sort((a, b) => a.d - b.d);
+  if (near.length === 0) return null;
+  if (near.length > 1 && near[1].d - near[0].d < 0.1) return null;
+  return near[0].o;
 }
 
 /** Los mensajes del detector están escritos para quien lo programa: aquí se
@@ -234,6 +272,7 @@ function CameraDetail({ id }: { id: string }) {
   const [followError, setFollowError] = useState<string | null>(null);
   const [controlNote, setControlNote] = useState<ControlNote | null>(null);
   const [safePreset, setSafePreset] = useSafePreset(id);
+  const [lostAfter, setLostAfter] = useLostAfter(id);
   const [gentle, toggleGentle] = useGentle(id);
   const [guide, saveGuide, setGuideLive] = useFollowGuide(id);
   const [saveDialog, setSaveDialog] = useState<SaveDialog | null>(null);
@@ -245,6 +284,10 @@ function CameraDetail({ id }: { id: string }) {
   const objects = useTracks(camera?.slug ?? "");
   const follow = useFollowState(camera?.id, camera?.slug);
   const following = follow !== null && follow.state !== "idle";
+  const objectsRef = useRef(objects);
+  objectsRef.current = objects;
+  const followingRef = useRef(following);
+  followingRef.current = following;
   // Se perdió y se la espera: la cámara no la está siguiendo todavía.
   const waiting = follow?.state === "waiting";
   // Las cajas grandes (gente cerca) abajo y las pequeñas encima: así se
@@ -379,6 +422,12 @@ function CameraDetail({ id }: { id: string }) {
     // Vale también para quien se está siguiendo ahora.
     if (camera) api.setFollowLostPreset(camera.id, value).catch(console.error);
   };
+
+  // El seguimiento lo usa desde ya y en lo que se siga después.
+  const cameraId = camera?.id;
+  useEffect(() => {
+    if (cameraId) api.setFollowLostAfter(cameraId, lostAfter).catch(console.error);
+  }, [cameraId, lostAfter]);
 
   const startFollow = async (trackId: number) => {
     if (!camera) return;
@@ -862,8 +911,9 @@ function CameraDetail({ id }: { id: string }) {
                     cambiar el tamaño.
                   </li>
                   <li>
-                    Si alguien se cruza, espera unos segundos a que reaparezca. Si no vuelve, va al plano
-                    seguro y la espera: al verla de nuevo, la reconoce por la ropa y la sigue sola.
+                    Si alguien se cruza, espera a que reaparezca (los segundos de «Esperar antes del plano
+                    seguro»; más si se quedó junto a otra persona). Si no vuelve, va al plano seguro y la
+                    espera: al verla de nuevo, la reconoce por la ropa y la sigue sola.
                   </li>
                   <li>
                     Para encuadrar a varias personas juntas, sigue a una y toca el + en la caja de las demás
@@ -994,6 +1044,29 @@ function CameraDetail({ id }: { id: string }) {
               </label>
             )}
 
+            {camera.ptz_enabled && (
+              <label className="field">
+                Esperar antes del plano seguro
+                <select
+                  value={lostAfter}
+                  onChange={(e) => {
+                    setLostAfter(Number(e.target.value));
+                    e.currentTarget.blur();
+                  }}
+                >
+                  {LOST_AFTER_CHOICES.map((s) => (
+                    <option key={s} value={s}>
+                      {s} segundos
+                    </option>
+                  ))}
+                </select>
+                <span className="field__hint">
+                  Cuánto tiempo sin ver a quien sigue antes de ir al plano seguro. Si dejó de verse junto a otra
+                  persona, espera más (hasta 30 segundos), porque seguramente sigue ahí.
+                </span>
+              </label>
+            )}
+
             {trackerOn && (
               <div className="panel__footer">
                 <button className="btn btn--ghost btn--small" onClick={toggleTracker}>
@@ -1019,6 +1092,12 @@ function CameraDetail({ id }: { id: string }) {
               trackerOn={trackerOn}
               lostPreset={safe?.preset_number ?? null}
               guide={guide}
+              onPointSaved={() => {
+                // Lo de ahora, no lo de cuando se tocó «Guardar punto».
+                if (followingRef.current) return;
+                const o = centeredPerson(objectsRef.current, guide);
+                if (o) startFollow(o.id);
+              }}
             />
           )}
 

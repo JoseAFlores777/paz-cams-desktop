@@ -74,12 +74,15 @@ export function OverviewPanel({
   trackerOn,
   lostPreset,
   guide,
+  onPointSaved,
 }: {
   camera: Camera;
   follow: FollowState | null;
   trackerOn: boolean;
   lostPreset: number | null;
   guide: FollowGuide;
+  /** Al guardar un punto: que esta cámara siga a quien tiene centrado. */
+  onPointSaved: () => void;
 }) {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [calibration, setCalibration] = useState<OverviewCalibration | null>(null);
@@ -143,6 +146,10 @@ export function OverviewPanel({
     run(async () => {
       const c = await api.addOverviewPoint(camera.id, selected);
       setSelected(null);
+      // José, 2026-12-13: al guardar el punto, la cámara no seguía a la
+      // persona. Ahora la sigue: queda encuadrada y, al moverse al lugar
+      // del siguiente punto, la cámara la lleva centrada.
+      onPointSaved();
       return c;
     });
   };
@@ -215,6 +222,11 @@ export function OverviewPanel({
             <li>Con el joystick o las flechas, déjala al centro del video de esta cámara.</li>
             <li>Tócala en la cámara fija (sobre el video) y «Guardar punto».</li>
           </ol>
+          <p className="hint">
+            {trackerOn
+              ? "Al guardar el punto, esta cámara sigue a esa persona: si camina al siguiente lugar, la lleva centrada. Antes de guardar el siguiente, espera a que la cámara se quede quieta."
+              : "Enciende el detector de esta cámara para que, al guardar el punto, siga a esa persona."}
+          </p>
           <p className="hint">
             Repite en {POINTS_ADVISED} o más lugares repartidos: adelante y atrás, a los dos lados y al centro.
             El zoom no importa.

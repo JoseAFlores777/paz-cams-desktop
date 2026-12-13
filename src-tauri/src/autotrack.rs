@@ -98,6 +98,21 @@ const STOP_AFTER: Duration = Duration::from_millis(300);
 const COAST_FOR: Duration = Duration::from_millis(800);
 /// Sin verla este tiempo, se da por perdida.
 const LOST_AFTER: Duration = Duration::from_secs(4);
+/// Lo que se puede elegir en la interfaz para `LOST_AFTER` (José,
+/// 2026-12-13: "un selector ... cuántos segundos deben de pasar antes de que
+/// vaya al plano seguro").
+pub const LOST_AFTER_RANGE: (u64, u64) = (1, 60);
+/// Si dejó de verse justo al lado de otra persona (alguien estuvo cerca de
+/// ella hasta `HIDDEN_BESIDE` antes de perderla) y donde estaba sigue
+/// habiendo una caja, lo más probable es que siga ahí, tapada o junto con la
+/// otra en una sola caja: José, 2026-12-13, "el pastor ... paró a un hermano
+/// y los dos estaban en el foco ... perdió al pastor teniéndolo enfrente y
+/// se fue al plano seguro". Mientras eso pase (visto hace menos de
+/// `HIDDEN_RECENT`), no se la da por perdida hasta `HIDDEN_MAX` (o lo
+/// elegido, si es más): la cámara se queda quieta, sin seguir a la otra.
+const HIDDEN_BESIDE: Duration = Duration::from_millis(500);
+const HIDDEN_RECENT: Duration = Duration::from_secs(1);
+const HIDDEN_MAX: Duration = Duration::from_secs(30);
 /// Si dejó de verse tocando un costado del cuadro (a menos de esto del
 /// borde), o yendo hacia él tan rápido que lo tocaría en `EXIT_AHEAD`, salió
 /// por ahí: en vez de detenerse, la cámara sigue girando hacia ese lado para
@@ -536,6 +551,11 @@ pub struct Follow {
     sent: Sent,
     last_sent_at: Option<Instant>,
     lost_preset: Option<u8>,
+    /// Cuánto sin verla antes de ir al plano seguro (ver `LOST_AFTER`).
+    lost_after: Duration,
+    /// La última vez que se vio una caja donde dejó de verse junto a otra
+    /// persona (ver `HIDDEN_MAX`).
+    hidden_at: Option<Instant>,
     /// Posición del zoom según la cámara, si contestó.
     zoom: Option<u16>,
     /// Qué velocidad le quedó a la cámara desde cada instante, según lo
@@ -837,6 +857,8 @@ impl Follow {
             sent: Sent::Nothing,
             last_sent_at: None,
             lost_preset,
+            lost_after: LOST_AFTER,
+            hidden_at: None,
             zoom: None,
             history: Vec::new(),
             axis_stopped_at: [None, None],
@@ -971,6 +993,12 @@ impl Follow {
 
     /// Cambia adónde ir si se pierde de vista (también a mitad de un
     /// seguimiento).
+    /// Cuántos segundos sin verla antes de ir al plano seguro (dentro de
+    /// `LOST_AFTER_RANGE`).
+    pub fn set_lost_after(&mut self, seconds: u64) {
+        self.lost_after = Duration::from_secs(seconds.clamp(LOST_AFTER_RANGE.0, LOST_AFTER_RANGE.1));
+    }
+
     pub fn set_lost_preset(&mut self, preset: Option<u8>) {
         self.lost_preset = preset;
     }
@@ -1111,10 +1139,12 @@ impl Follow {
         }
 
         let Some(target) = target else {
+            self.note_hidden(objects, now);
             self.on_missing(now, true, &mut step);
             return step;
         };
 
+        self.hidden_at = None;
         self.body.update(self.last_box, BBox::of(target));
         self.last_box = BBox::of(target);
         self.last_seen = now;
@@ -1164,7 +1194,9 @@ impl Follow {
             return;
         }
         let gone = now.duration_since(self.last_seen);
-        if gone >= LOST_AFTER {
+        let hidden = self.hidden_at.is_some_and(|t| now.saturating_duration_since(t) <= HIDDEN_RECENT)
+            && gone < HIDDEN_MAX.max(self.lost_after);
+        if gone >= self.lost_after && !hidden {
             if self.is_moving() {
                 step.commands.push(Command::Stop);
             }
@@ -1273,6 +1305,7 @@ impl Follow {
     /// pudo moverse mucho: lo de antes no sirve para saber hacia dónde
     /// camina).
     fn reattach(&mut self, o: &TrackObject, objects: &[TrackObject], now: Instant, step: &mut Step) {
+        self.hidden_at = None;
         self.target_id = o.id;
         self.id_since = now;
         self.body.arm = None;
@@ -1449,9 +1482,19 @@ impl Follow {
         let (pan, tilt) = self.turned_between(shown(self.last_seen), shown(now));
         let (px, py) = (lx + vx * ahead - kx * pan, ly + vy * ahead - ky * tilt);
         let model = Some(&self.look).filter(|l| l.ready());
+        // Si dejó de verse junto a otra persona, un número nuevo pegado a
+        // esa persona puede ser de ella (a BoT-SORT se le cruzan los
+        // números): con la ropa de las dos mezclada no se sabe. Solo uno que
+        // no se tape con nadie, o que se vea claramente como ella.
+        let beside = model.is_some() && self.beside_someone();
         let near = objects
             .iter()
             .filter(|o| o.label == self.label && !self.others.contains(&o.id))
+            .filter(|o| {
+                !beside
+                    || alone(o, objects)
+                    || matches!((model, &o.look), (Some(m), Some(l)) if m.like(l) >= LOOK_SAME)
+            })
             .filter(|o| {
                 let ratio = if self.last_box.h > 0.0 { o.h / self.last_box.h } else { 1.0 };
                 ratio >= REACQUIRE_SIZE_RATIO.0 && ratio <= REACQUIRE_SIZE_RATIO.1
@@ -1475,6 +1518,31 @@ impl Follow {
         }
         let candidate = self.look_match(objects, &[(lx, ly), (px, py)])?;
         self.confirm(candidate)
+    }
+
+    /// Si alguien estaba junto a ella cuando dejó de verse.
+    fn beside_someone(&self) -> bool {
+        self.near.values().any(|t| self.last_seen.saturating_duration_since(*t) <= HIDDEN_BESIDE)
+    }
+
+    /// No se la ve: si dejó de verse junto a otra persona y donde estaba
+    /// sigue habiendo una caja, se anota (ver `HIDDEN_MAX`).
+    fn note_hidden(&mut self, objects: &[TrackObject], now: Instant) {
+        if self.target_id == GROUP_ID || !self.beside_someone() {
+            return;
+        }
+        let (lx, ly) = self.last_box.center();
+        let there = objects.iter().any(|o| {
+            let (cx, cy) = BBox::of(o).center();
+            o.label == self.label && ((cx - lx).powi(2) + (cy - ly).powi(2)).sqrt() <= REACQUIRE_DISTANCE
+        });
+        if !there {
+            return;
+        }
+        if !self.hidden_at.is_some_and(|t| now.saturating_duration_since(t) <= HIDDEN_RECENT) {
+            log::info!("#{} dejó de verse junto a otra persona: se la espera ahí", self.target_id);
+        }
+        self.hidden_at = Some(now);
     }
 
     /// Si el número que se sigue ya no es ella: al cruzarse con alguien,
@@ -2435,6 +2503,9 @@ struct Aim {
     sent: ((i16, i16), Instant),
     since: Instant,
     position: Option<Position>,
+    /// La respuesta anterior a `position`: si las dos dicen lo mismo, la
+    /// cámara ya no se mueve (llegó, aunque no justo a lo pedido).
+    before: Option<Position>,
     position_asked: Instant,
 }
 
@@ -2494,6 +2565,9 @@ struct Inner {
     overview: OverviewState,
     /// slug -> la PTZ va hacia quien se tocó en la vista general.
     aims: HashMap<String, Aim>,
+    /// slug -> segundos sin verla antes del plano seguro, elegidos en la
+    /// interfaz (si no, `LOST_AFTER`).
+    lost_after: HashMap<String, u64>,
 }
 
 #[derive(Clone)]
@@ -2606,7 +2680,7 @@ impl AutoTracker {
                         if let Some(slot) = inner.follows.get_mut(&slug) {
                             slot.position = Some((p, at));
                         } else if let Some(aim) = inner.aims.get_mut(&slug) {
-                            aim.position = Some((p, at));
+                            aim.before = aim.position.replace((p, at));
                         }
                     }
                     None => log::debug!("Respuesta de posición rara de {}: {:02x?}", slug, reply),
@@ -2731,7 +2805,11 @@ impl AutoTracker {
     async fn finish_aim(&self, inner: &mut Inner, slug: &str, objects: &[TrackObject], now: Instant) {
         let Some(aim) = inner.aims.get(slug) else { return };
         let (target, at) = aim.sent;
-        if !arrived(target, at, aim.position, None, now) {
+        // Antes solo contaba llegar a menos de `ARRIVED_UNITS` de lo pedido:
+        // si la cámara paraba un poco antes (o lo pedido quedaba fuera de su
+        // recorrido), nunca "llegaba" y a los `AIM_GIVE_UP` se dejaba sin
+        // seguir a nadie.
+        if !arrived(target, at, aim.position, aim.before, now) {
             return;
         }
         let center = aim.guide.center();
@@ -2739,6 +2817,9 @@ impl AutoTracker {
         let aim = inner.aims.remove(slug).expect("está");
         let Some(mut follow) = Follow::start(objects, o.id, aim.lost_preset, now) else { return };
         follow.set_guide(aim.guide);
+        if let Some(&s) = inner.lost_after.get(slug) {
+            follow.set_lost_after(s);
+        }
         log::info!("Apuntando con la cámara fija: en {slug} se sigue a #{} (#{} en la vista general)", o.id, aim.overview_id);
         self.ask_zoom(slug, &aim.ip, aim.port);
         inner.follows.insert(
@@ -2822,6 +2903,7 @@ impl AutoTracker {
                 sent: (target, now),
                 since: now,
                 position: None,
+                before: None,
                 position_asked: now,
             },
         );
@@ -2869,6 +2951,9 @@ impl AutoTracker {
         let mut follow = Follow::start(objects, track_id, lost_preset, now)
             .ok_or_else(|| "Esa persona ya no está en pantalla.".to_string())?;
         follow.set_guide(guide);
+        if let Some(&s) = inner.lost_after.get(&camera.slug) {
+            follow.set_lost_after(s);
+        }
         log::info!("Siguiendo a #{} en {}", track_id, camera.slug);
         self.ask_zoom(&camera.slug, &camera.ip_address, camera.visca_port);
         // Si iba hacia alguien de la vista general, ahora sigue a este.
@@ -2926,6 +3011,9 @@ impl AutoTracker {
         let union = group.update(&objects, now).union.ok_or_else(|| "Esas personas ya no están en pantalla.".to_string())?;
         let mut follow = Follow::start(std::slice::from_ref(&union), GROUP_ID, lost_preset, now).expect("la caja está");
         follow.set_guide(guide);
+        if let Some(&s) = inner.lost_after.get(&camera.slug) {
+            follow.set_lost_after(s);
+        }
         log::info!("Siguiendo al grupo {:?} en {}", group.ids(), camera.slug);
         self.ask_zoom(&camera.slug, &camera.ip_address, camera.visca_port);
         inner.aims.remove(&camera.slug);
@@ -3047,6 +3135,17 @@ impl AutoTracker {
         if let Some(slot) = self.inner.lock().await.follows.get_mut(slug) {
             slot.follow.manual_zoom();
             slot.group_zoom.manual(Instant::now());
+        }
+    }
+
+    /// Cuántos segundos sin verla antes de ir al plano seguro en esta
+    /// cámara: para lo que se siga ahora y lo que se siga después.
+    pub async fn set_lost_after(&self, slug: &str, seconds: u64) {
+        let seconds = seconds.clamp(LOST_AFTER_RANGE.0, LOST_AFTER_RANGE.1);
+        let mut inner = self.inner.lock().await;
+        inner.lost_after.insert(slug.to_string(), seconds);
+        if let Some(slot) = inner.follows.get_mut(slug) {
+            slot.follow.set_lost_after(seconds);
         }
     }
 
@@ -5167,4 +5266,151 @@ mod tests {
         }
     }
 
+    // José, 2026-12-13: "El pastor ... paró a un hermano y los dos estaban
+    // en el foco ... por un momento empezó a detectar los dos y perdió al
+    // pastor teniéndolo enfrente ... se fue al plano seguro". El pastor es
+    // la roja (#5, al centro); el hermano, la azul (#6), se le acerca y se
+    // quedan juntos, tapándose.
+
+    /// Sigue a la roja al centro, con la azul lejos, hasta aprender la ropa
+    /// de las dos; después la azul se le pega en un segundo. Devuelve el
+    /// tiempo.
+    fn el_hermano_se_acerca(t0: Instant) -> (Follow, Vec<f32>, Vec<f32>, u64) {
+        let (roja, azul) = (ropa(0), ropa(16));
+        let lejos = [vestida(5, 0.5, &roja), vestida(6, 0.85, &azul)];
+        let mut f = Follow::start(&lejos, 5, None, t0).unwrap();
+        f.set_lost_preset(Some(2));
+        let mut t = 0;
+        for _ in 0..20 {
+            f.on_frame(&lejos, ms(t0, t));
+            t += 33;
+        }
+        for i in 1..=30u64 {
+            let x = 0.85 - (0.85 - 0.57) * i as f32 / 30.0;
+            let tapan = x < 0.585;
+            let r = if tapan { mezcla(&roja, &azul) } else { roja.clone() };
+            let a = if tapan { mezcla(&azul, &roja) } else { azul.clone() };
+            let paso = f.on_frame(&[vestida(5, 0.5, &r), vestida(6, x, &a)], ms(t0, t));
+            assert_eq!(paso.change, None, "{paso:?}");
+            t += 33;
+        }
+        assert_eq!(f.target_id(), 5);
+        (f, roja, azul, t)
+    }
+
+    /// `frames` durante `dur` ms: falla si la da por perdida, va al plano
+    /// seguro o se pasa a otro número que no sea `ok`.
+    fn juntos(f: &mut Follow, t0: Instant, t: &mut u64, dur: u64, ok: &[u32], frame: &dyn Fn() -> Vec<TrackObject>) {
+        let fin = *t + dur;
+        while *t < fin {
+            let paso = f.on_frame(&frame(), ms(t0, *t));
+            assert!(!paso.commands.contains(&Command::RecallPreset(2)), "fue al plano seguro a los {t} ms");
+            match paso.change {
+                None | Some(Change::Searching) | Some(Change::Found) => {}
+                Some(Change::Reacquired { new_id }) if ok.contains(&new_id) => {}
+                other => panic!("a los {t} ms: {other:?}"),
+            }
+            *t += 33;
+        }
+    }
+
+    /// Ya separados: hasta que se siga a `id` (o falla a los 3 s).
+    fn vuelve_a(f: &mut Follow, t0: Instant, t: &mut u64, id: u32, frame: &[TrackObject]) {
+        let desde = *t;
+        while f.target_id() != id || f.phase() == Phase::Waiting {
+            f.on_frame(frame, ms(t0, *t));
+            *t += 33;
+            assert!(*t - desde < 3000, "no volvió a seguir a #{id}: sigue a #{} ({:?})", f.target_id(), f.phase());
+        }
+        assert_ne!(f.phase(), Phase::Waiting);
+    }
+
+    #[test]
+    fn juntos_en_una_sola_caja_no_va_al_plano_seguro() {
+        // El detector ve a los dos como una sola persona, con el número de
+        // él, ocho segundos (el doble de lo que tardaba en irse).
+        let t0 = Instant::now();
+        let (mut f, roja, azul, mut t) = el_hermano_se_acerca(t0);
+        let una = vestida(6, 0.535, &mezcla(&azul, &roja));
+        juntos(&mut f, t0, &mut t, 8000, &[], &|| vec![una.clone()]);
+        assert_ne!(f.target_id(), 6, "nunca lo sigue a él");
+        // Se separan: ella vuelve con otro número, él se va con el suyo.
+        vuelve_a(&mut f, t0, &mut t, 11, &[vestida(11, 0.5, &roja), vestida(6, 0.8, &azul)]);
+    }
+
+    #[test]
+    fn juntos_con_un_numero_nuevo_la_sigue_a_ella() {
+        // A ella le dan otro número mientras se tapan (#11): se la sigue con
+        // ese número y nunca va al plano seguro.
+        let t0 = Instant::now();
+        let (mut f, roja, azul, mut t) = el_hermano_se_acerca(t0);
+        let (r, a) = (mezcla(&roja, &azul), mezcla(&azul, &roja));
+        juntos(&mut f, t0, &mut t, 8000, &[11], &|| vec![vestida(11, 0.5, &r), vestida(6, 0.57, &a)]);
+        vuelve_a(&mut f, t0, &mut t, 11, &[vestida(11, 0.5, &roja), vestida(6, 0.8, &azul)]);
+    }
+
+    #[test]
+    fn juntos_con_los_numeros_cruzados_no_sigue_al_hermano() {
+        // BoT-SORT le da a ella el número de él (#6) y a él uno nuevo (#13).
+        // Antes se aceptaba #13 (nuevo, justo donde estaba ella, y con la
+        // ropa de los dos mezclada parecía ella): se seguía al hermano.
+        let t0 = Instant::now();
+        let (mut f, roja, azul, mut t) = el_hermano_se_acerca(t0);
+        let (r, a) = (mezcla(&roja, &azul), mezcla(&azul, &roja));
+        juntos(&mut f, t0, &mut t, 8000, &[], &|| vec![vestida(6, 0.5, &r), vestida(13, 0.57, &a)]);
+        assert_ne!(f.target_id(), 13);
+        // Al separarse, se la reconoce por la ropa con el número de él.
+        vuelve_a(&mut f, t0, &mut t, 6, &[vestida(6, 0.5, &roja), vestida(13, 0.8, &azul)]);
+    }
+
+    #[test]
+    fn si_de_verdad_se_fue_va_al_plano_seguro_aunque_el_otro_siga_ahi() {
+        // Con la caja de él quieta donde estaba ella, a los `HIDDEN_MAX` se
+        // da por perdida igual.
+        let t0 = Instant::now();
+        let (mut f, roja, azul, mut t) = el_hermano_se_acerca(t0);
+        let _ = roja;
+        let el = vestida(6, 0.535, &azul);
+        let desde = t;
+        loop {
+            let paso = f.on_frame(&[el.clone()], ms(t0, t));
+            if paso.change == Some(Change::Waiting) {
+                assert!(paso.commands.contains(&Command::RecallPreset(2)));
+                break;
+            }
+            t += 33;
+            assert!(t - desde < HIDDEN_MAX.as_millis() as u64 + 1000, "no se rindió");
+        }
+        let tardo = t - desde;
+        assert!(tardo + 100 >= HIDDEN_MAX.as_millis() as u64, "se rindió a los {tardo} ms");
+    }
+
+    /// Sin nadie cerca, deja de verse: cuántos ms hasta ir al plano seguro.
+    fn hasta_el_plano_seguro(segundos: Option<u64>) -> u64 {
+        let t0 = Instant::now();
+        let (mut f, _roja, azul, mut t) = roja_y_azul(t0);
+        f.set_lost_preset(Some(2));
+        if let Some(s) = segundos {
+            f.set_lost_after(s);
+        }
+        let desde = t;
+        loop {
+            let paso = f.on_frame(&[vestida(6, 0.7, &azul)], ms(t0, t));
+            if paso.commands.contains(&Command::RecallPreset(2)) {
+                return t - desde;
+            }
+            t += 33;
+            assert!(t - desde < 70_000, "nunca fue al plano seguro");
+        }
+    }
+
+    #[test]
+    fn los_segundos_antes_del_plano_seguro_se_eligen() {
+        let cerca = |ms: u64, s: u64| ms.abs_diff(s * 1000) <= 50;
+        assert!(cerca(hasta_el_plano_seguro(None), 4), "por defecto, 4 s");
+        assert!(cerca(hasta_el_plano_seguro(Some(10)), 10));
+        assert!(cerca(hasta_el_plano_seguro(Some(2)), 2));
+        // Fuera de lo que se puede elegir, lo más cercano.
+        assert!(cerca(hasta_el_plano_seguro(Some(0)), LOST_AFTER_RANGE.0));
+    }
 }
