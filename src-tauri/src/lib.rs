@@ -237,18 +237,25 @@ pub fn run() {
 /// Detiene los seguimientos, los trackers y go2rtc. Se puede llamar más de
 /// una vez: al cerrar la ventana y otra vez al salir, la segunda no encuentra
 /// nada que detener.
+///
+/// Solo desde código que no corre en el runtime async (eventos de ventana,
+/// comandos síncronos): `block_on` dentro de una tarea async entra en
+/// pánico, y con `panic = "abort"` la app se cierra sin más. Desde una
+/// tarea async, `stop_sidecars_async(..).await`.
 pub(crate) fn stop_sidecars(app: &tauri::AppHandle) {
+    tauri::async_runtime::block_on(stop_sidecars_async(app));
+}
+
+/// Lo mismo que `stop_sidecars`, para llamarlo desde una tarea async (por
+/// ejemplo antes de instalar una actualización).
+pub(crate) async fn stop_sidecars_async(app: &tauri::AppHandle) {
     if let Some(auto) = app.try_state::<AutoTracker>() {
         let auto = (*auto).clone();
-        tauri::async_runtime::block_on(async move {
-            auto.release_all().await;
-        });
+        auto.release_all().await;
     }
     if let Some(tracker) = app.try_state::<TrackerManager>() {
         let tm = (*tracker).clone();
-        tauri::async_runtime::block_on(async move {
-            tm.stop_all().await;
-        });
+        tm.stop_all().await;
     }
     if let Some(go2rtc) = app.try_state::<Go2rtcManager>() {
         go2rtc.stop();

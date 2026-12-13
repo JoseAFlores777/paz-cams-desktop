@@ -275,8 +275,10 @@ pub async fn install(app: &AppHandle, db: &Db, app_data: &Path, settings: serde_
     let pending = Pending { from: current, to: update.version.clone(), restore_point: point };
     std::fs::write(app_data.join(PENDING_UPDATE), serde_json::to_string(&pending)?)?;
     // El instalador reemplaza go2rtc y el detector: no pueden estar
-    // corriendo.
-    crate::stop_sidecars(app);
+    // corriendo. Con `.await`: estamos en una tarea async, y el
+    // `stop_sidecars` síncrono (`block_on`) entraba en pánico aquí y cerraba
+    // la app sin instalar (pasó de 0.2.0 a 0.3.0).
+    crate::stop_sidecars_async(app).await;
     if let Err(e) = update.install(bytes) {
         // No llegó a instalar nada: se vuelve a abrir tal cual, y al abrir
         // avisa que no se completó.
@@ -400,6 +402,20 @@ pub fn apply_pending_restore(app_data: &Path) -> Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Por qué falló la actualización de 0.2.0 a 0.3.0: `install` corre en
+    /// una tarea async y llamaba al `stop_sidecars` síncrono, que usa
+    /// `block_on`; ahí tokio entra en pánico (y con `panic = "abort"` la
+    /// app se cerraba sin instalar). Ahora `install` usa
+    /// `stop_sidecars_async`.
+    #[test]
+    fn block_on_dentro_de_una_tarea_async_entra_en_panico() {
+        let task = tauri::async_runtime::spawn(async {
+            tauri::async_runtime::block_on(async {});
+        });
+        let result = tauri::async_runtime::block_on(task);
+        assert!(result.is_err(), "block_on dentro del runtime debería entrar en pánico");
+    }
     use super::*;
 
     fn release(tag: &str, with_manifest: bool) -> String {
