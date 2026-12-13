@@ -385,6 +385,20 @@ pub async fn set_follow_lost_preset(
     Ok(())
 }
 
+/// Cuántos segundos sin ver a quien se sigue antes de ir al plano seguro,
+/// en esta cámara: vale desde ya y para lo que se siga después.
+#[tauri::command]
+pub async fn set_follow_lost_after(
+    camera_id: String,
+    seconds: u64,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<(), String> {
+    let cam = find_camera(&state, &camera_id)?;
+    auto.set_lost_after(&cam.slug, seconds).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn release_target(
     camera_id: String,

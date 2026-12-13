@@ -6,13 +6,25 @@ export const PREFIX = "paz-cams:";
  *  pierde de vista a quien sigue. La clave conserva su nombre viejo para no
  *  perder lo que ya estaba elegido. */
 export const safePresetKey = (cameraId: string) => `${PREFIX}lost-preset:${cameraId}`;
+/** Cuántos segundos sin ver a quien sigue antes de ir al plano seguro. */
+export const lostAfterKey = (cameraId: string) => `${PREFIX}lost-after:${cameraId}`;
 /** Modo Suave: todo se mueve despacio, para cuando la cámara está al aire. */
 export const gentleKey = (cameraId: string) => `${PREFIX}gentle:${cameraId}`;
 /** Cuadro guía del seguimiento. */
 export const guideKey = (cameraId: string) => `${PREFIX}follow-guide:${cameraId}`;
 
 /** Las claves que van por cámara: `paz-cams:<nombre>:<id de la cámara>`. */
-const PER_CAMERA = /^paz-cams:(lost-preset|gentle|follow-guide):(.+)$/;
+const PER_CAMERA = /^paz-cams:(lost-preset|lost-after|gentle|follow-guide):(.+)$/;
+
+/** Lo que se puede elegir en «Esperar antes del plano seguro» (en el
+ *  seguimiento, `LOST_AFTER_RANGE` va de 1 a 60). */
+export const LOST_AFTER_CHOICES = [2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 45, 60];
+export const LOST_AFTER_DEFAULT = 4;
+
+export function readLostAfter(cameraId: string): number {
+  const v = Number(localStorage.getItem(lostAfterKey(cameraId)));
+  return Number.isInteger(v) && v >= 1 && v <= 60 ? v : LOST_AFTER_DEFAULT;
+}
 
 export function readSafePreset(cameraId: string): number | null {
   const v = Number(localStorage.getItem(safePresetKey(cameraId)));
