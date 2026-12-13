@@ -54,6 +54,34 @@ class FuenteTest(unittest.TestCase):
                 parse_args(["--slug", "x"])
             with self.assertRaises(SystemExit):
                 parse_args(["--slug", "x", "--rtsp", "rtsp://x", "--ndi", "y"])
+            with self.assertRaises(SystemExit):
+                parse_args(["--slug", "x", "--webcam", "0", "--ndi", "y"])
+            with self.assertRaises(SystemExit):
+                parse_args(["--slug", "x", "--webcam", "-1"])
+
+    def test_webcam(self):
+        a = parse_args(["--slug", "vista-general", "--webcam", "0", "--snapshot-every", "0.5"])
+        self.assertEqual((a.webcam, a.rtsp, a.ndi), (0, None, None), "la webcam 0 cuenta aunque sea cero")
+        self.assertTrue(parse_args(["--list-webcams"]).list_webcams)
+
+    def test_sin_webcams_la_lista_sale_vacia(self):
+        import tracker
+
+        class Cerrada:
+            def isOpened(self):
+                return False
+
+            def release(self):
+                pass
+
+        abiertas = []
+        original = tracker.cv2.VideoCapture
+        tracker.cv2.VideoCapture = lambda i, *_: abiertas.append(i) or Cerrada()
+        try:
+            self.assertEqual(tracker.list_webcams(3), [])
+        finally:
+            tracker.cv2.VideoCapture = original
+        self.assertEqual(abiertas, [0, 1, 2])
 
 
 if __name__ == "__main__":

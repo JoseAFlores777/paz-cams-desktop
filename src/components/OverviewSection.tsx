@@ -1,21 +1,22 @@
 import { useEffect, useState } from "react";
 import { useOverviewFeed } from "../hooks/useTrackerEvents";
 import { api } from "../lib/api";
-import { OVERVIEW_SLUG, type OverviewCamera } from "../types";
+import { OVERVIEW_SLUG, type OverviewCamera, type Webcam } from "../types";
 import { Icon } from "./Icon";
 
 const EMPTY: OverviewCamera = { source_kind: "ndi", source: "", ndi_ip: null, enabled: false };
 
 /** Lo que dice el detector de la cámara fija, en palabras del operador. */
 export function overviewProblem(message: string): string {
-  if (/fuente NDI|NDI/i.test(message)) return message;
+  if (/fuente NDI|NDI|webcam/i.test(message)) return message;
   if (/RTSP|stream|abrir/i.test(message)) return "No llega el video de la cámara fija. Revisa la dirección y que esté encendida.";
   return message;
 }
 
 /**
  * «Cámara fija», en Cámaras. Es opcional: sin ella todo funciona como
- * siempre. Con ella (una cámara que ve todo el lugar, por NDI o RTSP) las
+ * siempre. Con ella (una cámara que ve todo el lugar, por NDI, RTSP o una
+ * webcam conectada a la PC) las
  * cámaras que se mueven saben adónde ir cuando pierden a alguien, y se
  * puede tocar a una persona en la vista general para apuntarles.
  */
@@ -23,6 +24,7 @@ export function OverviewSection() {
   const [config, setConfig] = useState<OverviewCamera | null>(null);
   const [draft, setDraft] = useState<OverviewCamera>(EMPTY);
   const [sources, setSources] = useState<string[] | null>(null);
+  const [webcams, setWebcams] = useState<Webcam[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
@@ -53,6 +55,21 @@ export function OverviewSection() {
     }
   };
 
+  const searchWebcams = async (current: OverviewCamera) => {
+    setSearching(true);
+    setNote(null);
+    try {
+      const found = await api.listWebcams();
+      setWebcams(found);
+      if (found.length && !current.source) setDraft({ ...current, source: String(found[0].index) });
+    } catch (e) {
+      setWebcams(null);
+      setNote({ tone: "error", text: String(e) });
+    } finally {
+      setSearching(false);
+    }
+  };
+
   const save = async (next: OverviewCamera) => {
     setBusy(true);
     setNote(null);
@@ -73,6 +90,7 @@ export function OverviewSection() {
 
   const changed = JSON.stringify(config ?? EMPTY) !== JSON.stringify(draft);
   const isNdi = draft.source_kind === "ndi";
+  const isWebcam = draft.source_kind === "webcam";
 
   return (
     <section className="settings-section" id="camara-fija">
@@ -92,6 +110,8 @@ export function OverviewSection() {
             setDraft({ ...draft, enabled: e.target.checked });
             // La primera vez, busca las fuentes NDI sin que haya que pedirlo.
             if (e.target.checked && draft.source_kind === "ndi" && !draft.source && sources === null) search();
+            if (e.target.checked && draft.source_kind === "webcam" && !draft.source && webcams === null)
+              searchWebcams({ ...draft, enabled: true });
           }}
         />
         <span>Usar una cámara fija</span>
@@ -104,16 +124,56 @@ export function OverviewSection() {
             <select
               value={draft.source_kind}
               onChange={(e) => {
+                const kind = e.target.value as OverviewCamera["source_kind"];
+                const next = { ...draft, source_kind: kind, source: "" };
                 setSources(null);
-                setDraft({ ...draft, source_kind: e.target.value as OverviewCamera["source_kind"], source: "" });
+                setDraft(next);
+                // Como con NDI: las busca sola la primera vez.
+                if (kind === "webcam" && webcams === null) searchWebcams(next);
               }}
             >
               <option value="ndi">NDI (en la red)</option>
               <option value="rtsp">Dirección RTSP</option>
+              <option value="webcam">Webcam conectada a la PC</option>
             </select>
           </label>
 
-          {isNdi ? (
+          {isWebcam ? (
+            <label className="field field--full">
+              Webcam
+              <div className="overview-source">
+                <select
+                  value={draft.source}
+                  onChange={(e) => setDraft({ ...draft, source: e.target.value })}
+                  disabled={!webcams?.length && !draft.source}
+                >
+                  {!draft.source && <option value="">{searching ? "Buscando…" : "Ninguna elegida"}</option>}
+                  {draft.source && !webcams?.some((w) => String(w.index) === draft.source) && (
+                    <option value={draft.source}>Webcam {Number(draft.source) + 1}</option>
+                  )}
+                  {webcams?.map((w) => (
+                    <option key={w.index} value={String(w.index)}>
+                      Webcam {w.index + 1} ({w.width}×{w.height})
+                    </option>
+                  ))}
+                </select>
+                <button type="button" className="btn" onClick={() => searchWebcams(draft)} disabled={searching}>
+                  <Icon name="search" /> {searching ? "Buscando…" : "Buscar"}
+                </button>
+              </div>
+              {webcams && webcams.length === 0 ? (
+                <span className="field__hint">
+                  No se encontró ninguna. Revisa que esté conectada y que ningún otro programa (OBS, Zoom) la
+                  esté usando.
+                </span>
+              ) : (
+                <span className="field__hint">
+                  Si hay varias, la número 1 suele ser la de la computadora. Una que esté usando otro programa
+                  puede no aparecer.
+                </span>
+              )}
+            </label>
+          ) : isNdi ? (
             <>
               <label className="field">
                 IP del equipo que la manda (opcional)

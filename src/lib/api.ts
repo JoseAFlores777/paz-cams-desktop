@@ -13,6 +13,7 @@ import type {
   RestorePoint,
   StartupNotice,
   UpdateInfo,
+  Webcam,
 } from "../types";
 
 /** Cómo está una cámara: contesta, no contesta o no se mueve. */
@@ -119,6 +120,7 @@ export const api = {
     invoke<void>("set_overview", { overview }),
   listNdiSources: (ip: string | null) =>
     invoke<string[]>("list_ndi_sources", { ip }),
+  listWebcams: () => invoke<Webcam[]>("list_webcams"),
   overviewCalibration: (camera_id: string) =>
     invoke<OverviewCalibration>("overview_calibration", { cameraId: camera_id }),
   addOverviewPoint: (camera_id: string, overview_id: number) =>

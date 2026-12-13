@@ -80,6 +80,36 @@ pub enum TrackerMessage {
 const OVERVIEW_SNAPSHOT_EVERY: &str = "0.5";
 /// Lo que espera `list_ndi_sources` a que conteste el detector (que busca
 /// 3 s, más lo que tarda en arrancar).
+/// Lo que espera `list_webcams`: el detector carga OpenCV y abre cada número
+/// (en Windows, uno que no existe contesta enseguida).
+const WEBCAM_LIST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Una webcam conectada a la PC, como la ve el detector.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Webcam {
+    pub index: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// La respuesta de `--list-webcams`, entre las líneas que imprima el detector.
+fn parse_webcams(stdout: &str) -> Result<Vec<Webcam>> {
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Reply {
+        Webcams { devices: Vec<Webcam> },
+        Error { message: String },
+    }
+    for line in stdout.lines() {
+        match serde_json::from_str::<Reply>(line.trim()) {
+            Ok(Reply::Webcams { devices }) => return Ok(devices),
+            Ok(Reply::Error { message }) => anyhow::bail!(message),
+            Err(_) => {}
+        }
+    }
+    anyhow::bail!("El detector no dijo qué webcams hay")
+}
+
 const NDI_LIST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Ejecutable del detector dentro de los recursos de la app
@@ -149,6 +179,7 @@ impl TrackerManager {
                 }
                 a
             }
+            "webcam" => vec!["--webcam".to_string(), o.source.clone()],
             _ => vec!["--rtsp".to_string(), o.source.clone()],
         };
         args.extend(["--snapshot-every".to_string(), OVERVIEW_SNAPSHOT_EVERY.to_string()]);
@@ -182,6 +213,18 @@ impl TrackerManager {
             }
         }
         anyhow::bail!("El detector no dijo qué fuentes NDI hay")
+    }
+
+    /// Las webcams conectadas a esta PC, por número (el detector las abre una
+    /// por una: OpenCV no sabe sus nombres).
+    pub async fn list_webcams(&self) -> Result<Vec<Webcam>> {
+        let exe = self.exe()?;
+        let cmd = self.app.shell().command(exe).current_dir(self.work_dir()?).args(["--list-webcams"]);
+        let out = tokio::time::timeout(WEBCAM_LIST_TIMEOUT, cmd.output())
+            .await
+            .context("El detector tardó demasiado en buscar webcams")?
+            .context("No se pudo lanzar el detector")?;
+        parse_webcams(&String::from_utf8_lossy(&out.stdout))
     }
 
     /// Una app abierta desde Finder trabaja en "/", donde no se puede
@@ -546,5 +589,15 @@ mod tests {
             "rtsp://192.168.0.19:554/2 caído"
         );
         assert_eq!(redact_rtsp_credentials("Stream caído"), "Stream caído");
+    }
+
+    #[test]
+    fn lee_las_webcams_que_contesta_el_detector() {
+        let out = "algo suelto\n{\"type\":\"webcams\",\"devices\":[{\"index\":0,\"width\":1280,\"height\":720}]}\n";
+        assert_eq!(parse_webcams(out).unwrap(), vec![Webcam { index: 0, width: 1280, height: 720 }]);
+        assert_eq!(parse_webcams("{\"type\":\"webcams\",\"devices\":[]}").unwrap(), vec![]);
+        let err = parse_webcams("{\"type\":\"error\",\"message\":\"sin OpenCV\"}").unwrap_err();
+        assert_eq!(err.to_string(), "sin OpenCV");
+        assert!(parse_webcams("").is_err());
     }
 }

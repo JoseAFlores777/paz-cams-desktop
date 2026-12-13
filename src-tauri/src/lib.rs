@@ -207,6 +207,7 @@ pub fn run() {
             commands::get_overview,
             commands::set_overview,
             commands::list_ndi_sources,
+            commands::list_webcams,
             commands::overview_calibration,
             commands::add_overview_point,
             commands::delete_overview_point,

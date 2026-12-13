@@ -348,6 +348,7 @@ Una cámara que no se mueve y ve todo el lugar (por ejemplo, un plano general de
 
 - **NDI**: **Buscar** lista las fuentes NDI de la red (OBS con el plugin NDI, una PTZOptics con NDI|HX, NDI Tools…). Si no aparece (otra subred, o la red no deja pasar el aviso de NDI), escribe la IP del equipo que la manda. La biblioteca de NDI viene dentro de la app: no hace falta instalar NDI Tools.
 - **Dirección RTSP**: la de la cámara, con usuario y contraseña (`rtsp://usuario:contraseña@192.168.0.30:554/2`). Mejor el stream chico: el detector no necesita más.
+- **Webcam conectada a la PC** (USB o la de la computadora): **Buscar** lista las que contestan, por número («Webcam 1 (1280×720)»; la 1 suele ser la de la computadora). Una que esté usando otro programa (OBS, Zoom) puede no aparecer ni abrir: ciérralo primero. Se le pide 1280×720. En Mac, la primera vez macOS pide permiso para usar la cámara.
 
 Guardar la abre: abajo se ve lo que llega. La app corre un detector más para ella (otro proceso como el de cada cámara).
 

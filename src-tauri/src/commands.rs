@@ -447,15 +447,18 @@ pub async fn set_overview(
     let mut o = overview;
     o.source = o.source.trim().to_string();
     o.ndi_ip = o.ndi_ip.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    if o.source_kind != "ndi" && o.source_kind != "rtsp" {
+    if !["ndi", "rtsp", "webcam"].contains(&o.source_kind.as_str()) {
         return Err("Tipo de fuente desconocido.".into());
     }
     if o.enabled && o.source.is_empty() {
-        return Err(if o.source_kind == "ndi" {
-            "Elige la fuente NDI de la cámara fija.".into()
-        } else {
-            "Escribe la dirección de la cámara fija.".into()
+        return Err(match o.source_kind.as_str() {
+            "ndi" => "Elige la fuente NDI de la cámara fija.".into(),
+            "webcam" => "Elige la webcam de la cámara fija.".into(),
+            _ => "Escribe la dirección de la cámara fija.".into(),
         });
+    }
+    if o.source_kind == "webcam" && o.source.parse::<u32>().is_err() {
+        return Err("Elige la webcam de la cámara fija.".into());
     }
     state.db.set_overview(&o).map_err(err)?;
     if o.enabled {
@@ -465,6 +468,12 @@ pub async fn set_overview(
         auto.set_overview_enabled(false).await;
         tracker.stop(OVERVIEW_SLUG).await.map_err(err)
     }
+}
+
+/// Las webcams conectadas a esta PC.
+#[tauri::command]
+pub async fn list_webcams(tracker: State<'_, TrackerManager>) -> Result<Vec<crate::tracker::Webcam>, String> {
+    tracker.list_webcams().await.map_err(|e| format!("{e:#}"))
 }
 
 /// Las fuentes NDI de la red (y de `ip`, si se da).

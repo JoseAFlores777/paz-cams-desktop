@@ -138,12 +138,19 @@ export const OVERVIEW_SLUG = "vista-general";
 
 /** La cámara fija (opcional), que ve todo el lugar. */
 export interface OverviewCamera {
-  source_kind: "ndi" | "rtsp";
-  /** Nombre de la fuente NDI o dirección RTSP completa. */
+  source_kind: "ndi" | "rtsp" | "webcam";
+  /** Nombre de la fuente NDI, dirección RTSP completa o número de la webcam ("0", "1"…). */
   source: string;
   /** Con NDI: IP donde buscar la fuente, además de la red. */
   ndi_ip: string | null;
   enabled: boolean;
+}
+
+/** Una webcam conectada a la PC (la cámara fija puede ser una). */
+export interface Webcam {
+  index: number;
+  width: number;
+  height: number;
 }
 
 /** Un punto de la calibración de una cámara con la cámara fija. */

@@ -9,5 +9,8 @@
 <dict>
   <key>NSLocalNetworkUsageDescription</key>
   <string>El Calvario Studio necesita la red local para ver y mover las cámaras de la iglesia.</string>
+  <!-- La cámara fija puede ser una webcam conectada a la computadora. -->
+  <key>NSCameraUsageDescription</key>
+  <string>El Calvario Studio usa la webcam como cámara fija para ver todo el lugar.</string>
 </dict>
 </plist>

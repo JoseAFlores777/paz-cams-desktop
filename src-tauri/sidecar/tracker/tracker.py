@@ -15,6 +15,7 @@ de la propia cámara). Emite mensajes JSON por stdout, una línea por mensaje:
   {"type":"stopped","camera_slug":"..."}
   {"type":"snapshot","camera_slug":"...","jpeg":"data:image/jpeg;base64,..."}
   {"type":"ndi_sources","names":["EQUIPO (Cámara)", ...]}
+  {"type":"webcams","devices":[{"index":0,"width":1280,"height":720}, ...]}
 
 "tracks" sale en cada cuadro analizado, aunque venga vacío: así Rust sabe
 cuándo dejó de ver a quien sigue. "look" son los colores de la ropa (ver
@@ -29,7 +30,9 @@ no sabe mostrar, así que se ve con estas fotos. Rust decide a quién seguir y m
 Uso:
   tracker --slug optica_entrada --rtsp rtsp://... --model /ruta/yolov8n.pt
   tracker --slug vista-general --ndi "EQUIPO (Cámara)" --snapshot-every 0.5 --model ...
+  tracker --slug vista-general --webcam 0 --snapshot-every 0.5 --model ...
   tracker --list-ndi                         # las fuentes NDI de la red, y sale
+  tracker --list-webcams                     # las webcams conectadas, y sale
   tracker --check --model /ruta/yolov8n.pt   # prueba el empaquetado, sin cámara
 """
 
@@ -126,6 +129,49 @@ def open_capture(rtsp_url: str) -> Optional["cv2.VideoCapture"]:
     return cap
 
 
+# Webcam (cámara fija conectada a la PC por USB): hasta qué número buscar con
+# --list-webcams, y qué tamaño pedirle (sin pedirlo, muchas dan 640×480 y a
+# esa resolución se ve muy chica a la gente del fondo).
+WEBCAM_MAX_INDEX = 6
+WEBCAM_WIDTH = 1280
+WEBCAM_HEIGHT = 720
+
+
+def webcam_backend() -> int:
+    """En Windows, DirectShow: abre más rápido que Media Foundation y no
+    tarda en soltar la cámara. En Mac y Linux, el de siempre."""
+    return cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
+
+
+def open_webcam(index: int) -> Optional["cv2.VideoCapture"]:
+    cap = cv2.VideoCapture(index, webcam_backend())
+    if not cap.isOpened():
+        cap.release()
+        return None
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, WEBCAM_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, WEBCAM_HEIGHT)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return cap
+
+
+def list_webcams(max_index: int = WEBCAM_MAX_INDEX) -> list:
+    """Las webcams que abren y dan un cuadro, por número (OpenCV no sabe sus
+    nombres). Una que otro programa está usando puede no aparecer."""
+    found = []
+    for index in range(max_index):
+        cap = open_webcam(index)
+        if cap is None:
+            continue
+        try:
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                h, w = frame.shape[:2]
+                found.append({"index": index, "width": int(w), "height": int(h)})
+        finally:
+            cap.release()
+    return found
+
+
 class LatestFrame:
     """Lee el RTSP en un hilo aparte y guarda solo el último cuadro.
 
@@ -133,9 +179,11 @@ class LatestFrame:
     acumularlos: el detector siempre mira lo que está pasando ahora.
     """
 
-    def __init__(self, url: str, slug: str, cap: "cv2.VideoCapture") -> None:
+    def __init__(self, url: str, slug: str, cap: "cv2.VideoCapture", reopen=None) -> None:  # type: ignore[no-untyped-def]
         self.url = url
         self.slug = slug
+        # Cómo volver a abrirla si se cae (por defecto, como RTSP).
+        self._reopen = reopen or (lambda: open_capture(url))
         self.cap: Optional["cv2.VideoCapture"] = cap
         self._lock = threading.Lock()
         self._frame = None
@@ -162,7 +210,7 @@ class LatestFrame:
             if self.cap is not None:
                 self.cap.release()
             time.sleep(2)
-            self.cap = open_capture(self.url)
+            self.cap = self._reopen()
 
     def latest(self, after_seq: int):
         """El cuadro más nuevo que `after_seq`, o (None, after_seq) si no hay."""
@@ -432,6 +480,7 @@ def parse_args(argv=None):  # type: ignore[no-untyped-def]
     parser.add_argument("--rtsp")
     parser.add_argument("--ndi", help="Nombre de una fuente NDI, en vez de --rtsp")
     parser.add_argument("--ndi-ip", default="", help="IP donde buscar fuentes NDI, además de la red")
+    parser.add_argument("--webcam", type=int, help="Número de una webcam conectada, en vez de --rtsp")
     parser.add_argument(
         "--snapshot-every",
         type=float,
@@ -439,6 +488,7 @@ def parse_args(argv=None):  # type: ignore[no-untyped-def]
         help="Segundos entre fotos chicas del cuadro (0: ninguna)",
     )
     parser.add_argument("--list-ndi", action="store_true", help="Lista las fuentes NDI de la red y sale")
+    parser.add_argument("--list-webcams", action="store_true", help="Lista las webcams conectadas y sale")
     parser.add_argument("--model", default="yolov8n.pt", help="Ruta al modelo YOLO")
     parser.add_argument("--conf", type=float, default=0.4)
     parser.add_argument("--device", default="auto", help="auto, mps, cuda o cpu")
@@ -448,10 +498,13 @@ def parse_args(argv=None):  # type: ignore[no-untyped-def]
         help="Prueba el empaquetado sin cámara: analiza dos cuadros vacíos y sale",
     )
     args = parser.parse_args(argv)
-    if args.rtsp and args.ndi:
-        parser.error("--rtsp o --ndi, no los dos")
-    if not args.check and not args.list_ndi and not (args.slug and (args.rtsp or args.ndi)):
-        parser.error("faltan --slug y --rtsp (o --ndi)")
+    sources = [s for s in (args.rtsp, args.ndi, args.webcam) if s is not None]
+    if len(sources) > 1:
+        parser.error("solo una fuente: --rtsp, --ndi o --webcam")
+    if args.webcam is not None and args.webcam < 0:
+        parser.error("--webcam es un número desde 0")
+    if not args.check and not args.list_ndi and not args.list_webcams and not (args.slug and sources):
+        parser.error("faltan --slug y --rtsp (o --ndi o --webcam)")
     return args
 
 
@@ -464,6 +517,9 @@ def main() -> int:
             emit_error("ndi", str(e))
             return 1
         emit({"type": "ndi_sources", "names": names})
+        return 0
+    if args.list_webcams:
+        emit({"type": "webcams", "devices": list_webcams()})
         return 0
 
     slug = args.slug or "check"
@@ -512,6 +568,13 @@ def main() -> int:
         except ImportError as e:
             emit_error(slug, str(e))
             return 1
+    elif args.webcam is not None:
+        index = args.webcam
+        cap = open_webcam(index)
+        if cap is None:
+            emit_error(slug, f"No se pudo abrir la webcam {index + 1}. ¿Está conectada y ningún otro programa la usa?")
+            return 1
+        reader = LatestFrame(f"webcam {index}", slug, cap, reopen=lambda: open_webcam(index))
     else:
         cap = open_capture(args.rtsp)
         if cap is None:

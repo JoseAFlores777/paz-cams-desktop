@@ -48,10 +48,10 @@ pub struct CameraPreset {
 /// La cámara fija (vista general), opcional: ver `overview.rs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverviewCamera {
-    /// "ndi" o "rtsp".
+    /// "ndi", "rtsp" o "webcam".
     pub source_kind: String,
-    /// El nombre de la fuente NDI ("EQUIPO (Cámara)") o la dirección RTSP
-    /// completa.
+    /// El nombre de la fuente NDI ("EQUIPO (Cámara)"), la dirección RTSP
+    /// completa o el número de la webcam conectada a la PC ("0", "1"…).
     pub source: String,
     /// Con NDI: IP donde buscar la fuente, además de la red (si está en otra
     /// subred o la red no deja pasar el aviso de NDI).
