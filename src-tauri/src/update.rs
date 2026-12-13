@@ -48,8 +48,13 @@ const TOKEN: Option<&str> = option_env!("EL_CALVARIO_UPDATE_TOKEN");
 /// Clave pública (minisign, la que da `tauri signer generate`) con que se
 /// verifica el instalador bajado.
 const PUBKEY: Option<&str> = option_env!("EL_CALVARIO_UPDATER_PUBKEY");
-/// El archivo del release que describe la versión para el plugin.
-const MANIFEST: &str = "latest.json";
+/// El archivo del release que describe la versión para el plugin. El
+/// instalador con GPU usa otro (`latest-gpu.json`): así se actualiza a la
+/// versión con GPU y no a la normal.
+const MANIFEST: &str = match option_env!("EL_CALVARIO_UPDATE_MANIFEST") {
+    Some(m) => m,
+    None => "latest.json",
+};
 /// Puntos de restauración que se guardan (los más viejos se borran).
 const KEEP_RESTORE_POINTS: usize = 10;
 /// En la carpeta de la app: la actualización en curso, y el punto de

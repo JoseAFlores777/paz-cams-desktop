@@ -1,30 +1,37 @@
 ; Ganchos del instalador NSIS de El Calvario Studio (tauri.conf.json,
 ; bundle.windows.nsis.installerHooks).
+;
+; Antes de copiar los archivos, y antes de desinstalar, liberar.ps1 cierra lo
+; que use la carpeta de la app y aparta lo que siga en uso: así el instalador
+; no se detiene con "Error abriendo archivo para escritura" y nadie tiene que
+; cerrar procesos a mano (José, 2026-12-13). Corre antes de que Tauri revise
+; si la app está abierta, así que tampoco pregunta por ella.
 
-; Antes de copiar los archivos: cierra el detector (tracker.exe) y go2rtc.exe
-; que corran desde la carpeta de la app, y cualquier otro proceso que tenga
-; abierta una DLL de la carpeta del detector (la app misma ya la cierra Tauri). Si quedó abierto, por
-; ejemplo porque la versión anterior se cerró de golpe sin cerrarlos, Windows
-; no deja reemplazar sus archivos y el instalador se detenía con "Error
-; abriendo archivo para escritura: ...\detector\_internal\MSVCP140_ATOMIC_WAIT.dll"
-; (José, 2026-12-13, al pasar a la 0.3.1). Solo procesos de esta carpeta:
-; otro programa que se llame igual no se toca, y el desinstalador, que a veces
-; corre desde esta carpeta pero no carga nada del detector, tampoco.
-!macro EL_CALVARIO_CLOSE_RUNNING
-  DetailPrint "Cerrando el detector y el video de la versión anterior..."
+; La carpeta de este archivo, para encontrar liberar.ps1 al compilar.
+!define EL_CALVARIO_HOOKS_DIR "${__FILEDIR__}"
+
+!macro EL_CALVARIO_FREE_INSTDIR
+  DetailPrint "Cerrando El Calvario Studio y liberando sus archivos..."
   Push $0
-  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = '$INSTDIR\'; Get-Process | Where-Object { ($$_.ProcessName -in 'tracker','go2rtc' -and $$_.Path -and $$_.Path.StartsWith($$d, [System.StringComparison]::OrdinalIgnoreCase)) -or ($$_.Modules | Where-Object { $$_.FileName -and $$_.FileName.StartsWith($$d + 'detector\', [System.StringComparison]::OrdinalIgnoreCase) }) } | Stop-Process -Force -ErrorAction SilentlyContinue"`
+  Push $1
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\liberar.ps1" "${EL_CALVARIO_HOOKS_DIR}\liberar.ps1"
+  ; El instalador es de 32 bits: el PowerShell de 32 bits no ve qué DLL tienen
+  ; cargadas los procesos de 64 bits (la app, el detector). Se usa el de 64.
+  StrCpy $1 "$WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+  ${If} ${FileExists} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    StrCpy $1 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  ${EndIf}
+  nsExec::ExecToLog `"$1" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\liberar.ps1" -Dir "$INSTDIR"`
   Pop $0
+  Pop $1
   Pop $0
-  ; Windows tarda un momento en soltar los archivos de un proceso cerrado.
-  Sleep 1500
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
-  !insertmacro EL_CALVARIO_CLOSE_RUNNING
+  !insertmacro EL_CALVARIO_FREE_INSTDIR
 !macroend
 
-; Al desinstalar, lo mismo: si no, quedan archivos sin borrar.
 !macro NSIS_HOOK_PREUNINSTALL
-  !insertmacro EL_CALVARIO_CLOSE_RUNNING
+  !insertmacro EL_CALVARIO_FREE_INSTDIR
 !macroend

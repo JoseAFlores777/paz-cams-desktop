@@ -320,6 +320,15 @@ pub fn is_tracker_running(camera_id: String, tracker: State<TrackerManager>) -> 
     tracker.is_running(&camera_id)
 }
 
+/// Dónde detecta el detector de esta cámara (tarjeta gráfica o procesador).
+#[tauri::command]
+pub fn tracker_device(
+    camera_id: String,
+    tracker: State<TrackerManager>,
+) -> Option<crate::tracker::TrackerDevice> {
+    tracker.device(&camera_id)
+}
+
 // ---------- Seguir con un clic ----------
 
 /// Empieza a seguir a la persona `track_id` (el número que muestra su caja).

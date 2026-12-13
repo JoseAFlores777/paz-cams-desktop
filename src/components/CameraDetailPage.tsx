@@ -115,6 +115,14 @@ function centeredPerson(objects: TrackObject[], guide: FollowGuide): TrackObject
   return near[0].o;
 }
 
+/** Dónde detecta el detector, dicho para el operador. */
+function deviceLabel(device?: string | null, gpu?: string | null): string | null {
+  if (device === "cuda") return gpu ? `la tarjeta gráfica (${gpu})` : "la tarjeta gráfica";
+  if (device === "mps") return "la tarjeta gráfica";
+  if (device === "cpu") return "el procesador";
+  return null;
+}
+
 /** Los mensajes del detector están escritos para quien lo programa: aquí se
  *  dicen para el operador. Los que se arreglan solos van como aviso. */
 function trackerProblem(raw: string): { level: "warn" | "error"; text: string } {
@@ -269,6 +277,9 @@ function CameraDetail({ id }: { id: string }) {
   // "started" llega cuando ya está detectando.
   const [trackerReady, setTrackerReady] = useState(false);
   const [trackerError, setTrackerError] = useState<string | null>(null);
+  // Dónde detecta: "la tarjeta gráfica (…)" o "el procesador". Llega con
+  // "started"; null mientras no se sabe.
+  const [trackerDevice, setTrackerDevice] = useState<string | null>(null);
   const [followError, setFollowError] = useState<string | null>(null);
   const [controlNote, setControlNote] = useState<ControlNote | null>(null);
   const [safePreset, setSafePreset] = useSafePreset(id);
@@ -306,6 +317,10 @@ function CameraDetail({ id }: { id: string }) {
       setTrackerOn(running);
       setTrackerReady(running);
     });
+    api
+      .trackerDevice(id)
+      .then((d) => setTrackerDevice(d ? deviceLabel(d.device, d.gpu) : null))
+      .catch(console.error);
   }, [id]);
 
   const slug = camera?.slug;
@@ -315,11 +330,14 @@ function CameraDetail({ id }: { id: string }) {
       if (msg.type === "started" || msg.type === "tracks" || msg.type === "detection") {
         setTrackerReady(true);
         setTrackerError(null);
+        if (msg.type === "started") setTrackerDevice(deviceLabel(msg.device, msg.gpu));
       } else if (msg.type === "error") {
         setTrackerError(msg.message);
+        if (msg.message.includes("Falló la GPU")) setTrackerDevice(deviceLabel("cpu"));
       } else if (msg.type === "stopped") {
         setTrackerOn(false);
         setTrackerReady(false);
+        setTrackerDevice(null);
       }
     },
     [slug],
@@ -999,6 +1017,7 @@ function CameraDetail({ id }: { id: string }) {
             ) : trackerReady && !problem ? (
               <div className="status-line status-line--ok" role="status">
                 <span className="dot" /> Detector listo
+                {trackerDevice && <span className="muted">· usa {trackerDevice}</span>}
               </div>
             ) : !problem ? (
               <div className="status-line" role="status">

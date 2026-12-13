@@ -13,7 +13,9 @@
 param(
   [string]$Python = "python",
   [string]$TorchIndexUrl = "",
-  [string]$Bundles = "nsis,msi"
+  [string]$Bundles = "nsis,msi",
+  # El instalador con GPU (tarjetas NVIDIA): ver sidecar\tracker\build.ps1.
+  [switch]$Gpu
 )
 
 $ErrorActionPreference = "Stop"
@@ -45,7 +47,12 @@ Invoke-Checked { & (Join-Path $PSScriptRoot "fetch-go2rtc.ps1") } "fetch-go2rtc.
 Invoke-Checked { & (Join-Path $PSScriptRoot "fetch-model.ps1") } "fetch-model.ps1"
 
 Write-Host "==> Detector"
-& (Join-Path $Root "src-tauri\sidecar\tracker\build.ps1") -Python $Python -TorchIndexUrl $TorchIndexUrl
+& (Join-Path $Root "src-tauri\sidecar\tracker\build.ps1") -Python $Python -TorchIndexUrl $TorchIndexUrl -Gpu:$Gpu
+if (-not $?) { throw "Falló el detector" }
+
+# La app con GPU se actualiza con latest-gpu.json (update.rs): así sigue en
+# la versión con GPU.
+if ($Gpu) { $env:EL_CALVARIO_UPDATE_MANIFEST = "latest-gpu.json" } else { Remove-Item Env:EL_CALVARIO_UPDATE_MANIFEST -ErrorAction SilentlyContinue }
 
 Write-Host "==> Interfaz y app"
 Invoke-Checked { npm ci } "npm ci"

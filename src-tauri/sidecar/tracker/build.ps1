@@ -8,14 +8,28 @@
 # Salida: ..\tracker-dist\ con tracker.exe y su carpeta _internal. Tauri la
 # copia como recurso "detector" (bundle.resources en tauri.conf.json).
 #
-# GPU: el torch de PyPI para Windows solo usa el procesador. Con una tarjeta
-# NVIDIA se puede pedir el de CUDA, con el índice de PyTorch que corresponda
-# a la versión fijada en requirements.txt, por ejemplo:
+# GPU: el torch de PyPI para Windows solo usa el procesador. Con -Gpu se
+# empaqueta el torch con CUDA de abajo (instalador aparte, "-gpu"): si no hay
+# tarjeta NVIDIA que sirva, el detector sigue con el procesador.
+#   .\build.ps1 -Gpu
+# Con -TorchIndexUrl se pide otro índice de PyTorch para la versión fijada en
+# requirements.txt, por ejemplo:
 #   .\build.ps1 -TorchIndexUrl https://download.pytorch.org/whl/cu128
 param(
   [string]$Python = "python",
-  [string]$TorchIndexUrl = ""
+  [string]$TorchIndexUrl = "",
+  [switch]$Gpu
 )
+
+# El torch con CUDA del instalador con GPU. CUDA 12.6 porque es el último que
+# trae código para las tarjetas Pascal (sm_61), como la GTX 1050 de la PC de
+# José: los de CUDA 12.8 en adelante ya no. Y torch 2.14.1 porque es el más
+# nuevo que PyTorch publica con CUDA 12.6 (el 2.15.0 de requirements.txt no
+# está). Driver de NVIDIA: 528 o más nuevo.
+$GpuIndex = "https://download.pytorch.org/whl/cu126"
+$GpuTorch = "torch==2.14.1"
+$GpuTorchvision = "torchvision==0.29.1"
+$GpuArch = "sm_61"
 
 $ErrorActionPreference = "Stop"
 
@@ -45,12 +59,25 @@ try {
 
   Write-Host "==> Instalando dependencias"
   Invoke-Checked $Py @("-m", "pip", "install", "--upgrade", "pip")
-  if ($TorchIndexUrl) {
+  $Requirements = "requirements.txt"
+  if ($Gpu) {
+    # torch y torchvision de CUDA primero, y el resto sin los dos: si no, pip
+    # cambiaría este torch por el 2.15.0 de PyPI, que solo usa el procesador.
+    Invoke-Checked $Py @("-m", "pip", "install", $GpuTorch, $GpuTorchvision, "--index-url", $GpuIndex)
+    $Requirements = Join-Path $env:TEMP "el-calvario-requirements-gpu.txt"
+    Get-Content requirements.txt |
+      Where-Object { $_ -notmatch '^(torch|torchvision)==' } |
+      Set-Content -Encoding utf8 $Requirements
+    $Arch = & $Py -c "import torch; print(torch.version.cuda, ' '.join(torch.cuda.get_arch_list()))"
+    if ($LASTEXITCODE -ne 0) { throw "No pude importar torch con CUDA" }
+    Write-Host "    torch con CUDA: $Arch"
+    if ($Arch -notmatch "\b$GpuArch\b") { throw "Este torch no trae código para $GpuArch (GTX 1050): $Arch" }
+  } elseif ($TorchIndexUrl) {
     # torch y torchvision de CUDA primero; el resto ya los encuentra instalados.
     Invoke-Checked $Py @("-m", "pip", "install", (Get-Pin "torch"), (Get-Pin "torchvision"),
       "--index-url", $TorchIndexUrl)
   }
-  Invoke-Checked $Py @("-m", "pip", "install", "-r", "requirements.txt")
+  Invoke-Checked $Py @("-m", "pip", "install", "-r", $Requirements)
   # ultralytics instala además opencv-python, y los dos escriben en la misma
   # carpeta cv2: queda una mezcla. Se quita opencv-python y se reinstala el
   # headless fijado.
