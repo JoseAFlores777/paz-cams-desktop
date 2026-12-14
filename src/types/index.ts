@@ -37,6 +37,8 @@ export interface CameraPreset {
   description: string | null;
   /** Foto pequeña (data URL JPEG) de cómo se veía al guardarla. */
   thumbnail?: string | null;
+  /** Su lugar en la lista como la ordenó el operador; null sin ordenar. */
+  position?: number | null;
   created_at: string;
 }
 

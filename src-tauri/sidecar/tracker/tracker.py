@@ -99,6 +99,13 @@ LOOK_SATS = 3
 LOOK_GRAYS = 4
 LOOK_MIN_SAT = 50
 LOOK_MIN_VAL = 40
+# Una persona de pie entera tiene la caja más de CUT_ASPECT veces más alta
+# que ancha; con menos, puede ser que se le vea solo de la cintura o del pecho
+# para arriba (detrás del púlpito). Para esas cajas va además `look_top`: la
+# ropa mirando el torso en la parte de abajo de la caja (CUT_TORSO: arriba,
+# abajo y costados, en fracciones de la caja).
+CUT_ASPECT = 2.0
+CUT_TORSO = (0.4, 0.95, 0.22)
 
 _emit_lock = threading.Lock()
 
@@ -364,14 +371,28 @@ class NdiFrames:
             return self._frame, self._seq
 
 
-def look_of(frame, x1: float, y1: float, x2: float, y2: float, person: bool) -> Optional[list]:
+def cut_off(x1: float, y1: float, x2: float, y2: float) -> bool:
+    """Si la caja de una persona puede estar cortada abajo: más ancha de lo
+    que es alguien de pie entero (detrás de un púlpito o una mesa solo se le
+    ve de la cintura o del pecho para arriba)."""
+    bw, bh = x2 - x1, y2 - y1
+    return bw > 0 and bh / bw < CUT_ASPECT
+
+
+def look_of(frame, x1: float, y1: float, x2: float, y2: float, person: bool, top_half: bool = False) -> Optional[list]:
     """Colores de la ropa dentro de una caja (en píxeles del cuadro).
 
     En una persona mira el torso: debajo de la cabeza, arriba de la cintura y
     sin los costados, donde están los brazos y el fondo. En otros objetos, el
     centro. `None` si la caja es muy chica para decir algo.
+
+    `top_half`: la caja es solo la parte de arriba de la persona (ver
+    `cut_off`), así que el torso es la parte de abajo de la caja.
     """
-    top, bottom, side = (0.18, 0.55, 0.22) if person else (0.2, 0.8, 0.2)
+    if person and top_half:
+        top, bottom, side = CUT_TORSO
+    else:
+        top, bottom, side = (0.18, 0.55, 0.22) if person else (0.2, 0.8, 0.2)
     bw, bh = x2 - x1, y2 - y1
     h, w = frame.shape[:2]
     ys, ye = max(0, int(y1 + bh * top)), min(h, int(y1 + bh * bottom))
@@ -721,6 +742,10 @@ def main() -> int:
                 look = look_of(frame, x1, y1, x2, y2, label == "person")
                 if look is not None:
                     obj["look"] = look
+                if label == "person" and cut_off(x1, y1, x2, y2):
+                    look_top = look_of(frame, x1, y1, x2, y2, True, top_half=True)
+                    if look_top is not None:
+                        obj["look_top"] = look_top
                 objects.append(obj)
 
         emit({"type": "tracks", "camera_slug": slug, "objects": objects})

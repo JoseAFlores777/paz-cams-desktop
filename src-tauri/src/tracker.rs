@@ -36,6 +36,11 @@ pub struct TrackObject {
     /// interfaz.
     #[serde(default, skip_serializing)]
     pub look: Option<Vec<f32>>,
+    /// La misma ropa, pero suponiendo que la caja es solo la parte de arriba
+    /// de la persona (detrás del púlpito se le ve del pecho para arriba). Solo
+    /// en cajas anchas para alguien de pie (ver `cut_off` en tracker.py).
+    #[serde(default, skip_serializing)]
+    pub look_top: Option<Vec<f32>>,
 }
 
 /// Ver a alguien otra vez antes de esto sigue siendo la misma visita en el

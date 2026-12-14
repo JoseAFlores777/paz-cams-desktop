@@ -390,6 +390,7 @@ mod tests {
             w: 0.04,
             h: 0.15,
             look: None,
+            look_top: None,
         }
     }
 
@@ -535,6 +536,7 @@ mod tests {
             w: 0.1,
             h: 0.6,
             look: None,
+            look_top: None,
         };
         let center = (0.5, 0.5);
         let todos = |_: &TrackObject| true;

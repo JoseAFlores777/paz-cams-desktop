@@ -7,7 +7,7 @@ import unittest
 
 import numpy as np
 
-from tracker import look_of
+from tracker import cut_off, look_of
 
 
 def sim(a, b):
@@ -29,6 +29,21 @@ def person(shirt_bgr, background_bgr=(40, 120, 40), size=(360, 640)):
 
 
 class LookTest(unittest.TestCase):
+
+    def test_detras_del_pulpito_mira_la_camisa(self):
+        # José, 2026-12-14: detrás del púlpito no lo reconocía. Solo se le ve
+        # del pecho para arriba: la caja termina donde empieza el púlpito.
+        frame, box = person((0, 0, 200))
+        entero = look_of(frame, *box, person=True)
+        x1, y1, x2, _ = box
+        frame[y1 + 110:, :] = (20, 60, 110)  # el púlpito, de madera
+        cortada = (x1, y1, x2, y1 + 110)
+        self.assertTrue(cut_off(*cortada))
+        self.assertFalse(cut_off(*box))
+        como_siempre = look_of(frame, *cortada, person=True)
+        arriba = look_of(frame, *cortada, person=True, top_half=True)
+        self.assertGreater(sim(arriba, entero), 0.7)
+        self.assertGreater(sim(arriba, entero), sim(como_siempre, entero))
     def test_suma_uno_y_tiene_28_grupos(self):
         frame, box = person((0, 0, 200))
         look = look_of(frame, *box, person=True)

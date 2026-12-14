@@ -540,6 +540,14 @@ kbd {
 .preset-card:hover { border-color: var(--border-hover); background: var(--surface-3); }
 .preset-card:active { transform: translateY(1px); }
 .preset-card--safe { border-color: rgba(var(--brand-rgb), 0.55); }
+.panel__actions { display: flex; gap: var(--s2); }
+/* Ordenando: la tarjeta no lleva la cámara, tiene flechas. */
+.preset-card--ordering { cursor: default; }
+.preset-card--ordering:hover { border-color: var(--border-strong); background: var(--surface-2); }
+.preset-card--ordering:active { transform: none; }
+.preset-card__order { display: flex; align-items: center; gap: var(--s1, 4px); padding: 4px; }
+.preset-card__order .preset-card__name { flex: 1; min-width: 0; text-align: center; padding: 0; }
+.preset-card__order .btn { padding: 0 8px; font-size: var(--fs-md); line-height: 1.4; }
 .preset-card__shot { position: relative; display: block; aspect-ratio: 16 / 9; background: #000; }
 .preset-card__shot img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .preset-card__none {

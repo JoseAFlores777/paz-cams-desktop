@@ -65,6 +65,9 @@ export const api = {
   recallPreset: (camera_id: string, preset: number, gentle = false) =>
     invoke<void>("recall_preset_cmd", { cameraId: camera_id, preset, gentle }),
   deletePreset: (id: string) => invoke<void>("delete_preset", { id }),
+  /** Ordena las posiciones como `ids` (solo en la app). Devuelve la lista. */
+  reorderPresets: (camera_id: string, ids: string[]) =>
+    invoke<CameraPreset[]>("reorder_presets", { cameraId: camera_id, ids }),
 
   // Estado de la cámara
   cameraStatus: (camera_id: string) =>

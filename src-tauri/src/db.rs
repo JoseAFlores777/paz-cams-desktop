@@ -43,6 +43,10 @@ pub struct CameraPreset {
     /// Foto chica (JPEG en data URL, ~6 KB) de cómo se veía al guardarla.
     #[serde(default)]
     pub thumbnail: Option<String>,
+    /// Su lugar en la lista, como la ordenó el operador (0 la primera). Sin
+    /// ordenar todavía, `None`: van al final, por número.
+    #[serde(default)]
+    pub position: Option<i64>,
 }
 
 /// La cámara fija (vista general), opcional: ver `overview.rs`.
@@ -149,6 +153,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "tablas de cámaras, posiciones e historial", up: migration_1 },
     Migration { version: 2, name: "foto de cada posición", up: migration_2 },
     Migration { version: 3, name: "cámara fija y su calibración", up: migration_3 },
+    Migration { version: 4, name: "orden de las posiciones", up: migration_4 },
 ];
 
 /// Las tablas de la primera versión. Las bases de antes de las migraciones
@@ -213,6 +218,13 @@ fn migration_2(conn: &Connection) -> Result<()> {
     if !has_thumbnail {
         conn.execute("ALTER TABLE camera_presets ADD COLUMN thumbnail TEXT", [])?;
     }
+    Ok(())
+}
+
+/// `camera_presets.position`: el orden en que el operador quiere ver sus
+/// posiciones.
+fn migration_4(conn: &Connection) -> Result<()> {
+    conn.execute("ALTER TABLE camera_presets ADD COLUMN position INTEGER", [])?;
     Ok(())
 }
 
@@ -435,8 +447,9 @@ impl Db {
     pub fn list_presets(&self, camera_id: &str) -> Result<Vec<CameraPreset>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, camera_id, preset_number, name, description, created_at, thumbnail
-             FROM camera_presets WHERE camera_id = ?1 ORDER BY preset_number",
+            "SELECT id, camera_id, preset_number, name, description, created_at, thumbnail, position
+             FROM camera_presets WHERE camera_id = ?1
+             ORDER BY position IS NULL, position, preset_number",
         )?;
         let rows = stmt
             .query_map([camera_id], row_to_preset)?
@@ -450,17 +463,57 @@ impl Db {
         }
         preset.created_at = Utc::now();
         let conn = self.conn.lock();
+        // Guardar encima de una posición la deja en su lugar de la lista.
+        if preset.position.is_none() {
+            preset.position = conn
+                .query_row(
+                    "SELECT position FROM camera_presets WHERE camera_id = ?1 AND preset_number = ?2",
+                    params![preset.camera_id, preset.preset_number],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten();
+        }
         conn.execute(
             "INSERT OR REPLACE INTO camera_presets
-             (id, camera_id, preset_number, name, description, created_at, thumbnail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (id, camera_id, preset_number, name, description, created_at, thumbnail, position)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 preset.id, preset.camera_id, preset.preset_number,
                 preset.name, preset.description, preset.created_at.to_rfc3339(),
-                preset.thumbnail,
+                preset.thumbnail, preset.position,
             ],
         )?;
         Ok(preset)
+    }
+
+    /// Ordena las posiciones de una cámara como `ids` (la primera, la de
+    /// arriba). Las que no estén en `ids` quedan después, en su orden.
+    pub fn reorder_presets(&self, camera_id: &str, ids: &[String]) -> Result<Vec<CameraPreset>> {
+        let current = self.list_presets(camera_id)?;
+        let mut order: Vec<&str> = Vec::new();
+        for id in ids {
+            if current.iter().any(|p| p.id == *id) && !order.contains(&id.as_str()) {
+                order.push(id);
+            }
+        }
+        for p in &current {
+            if !order.contains(&p.id.as_str()) {
+                order.push(&p.id);
+            }
+        }
+        {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            for (i, id) in order.iter().enumerate() {
+                tx.execute(
+                    "UPDATE camera_presets SET position = ?1 WHERE id = ?2 AND camera_id = ?3",
+                    params![i as i64, id, camera_id],
+                )?;
+            }
+            tx.commit()?;
+        }
+        self.list_presets(camera_id)
     }
 
     pub fn delete_preset(&self, id: &str) -> Result<()> {
@@ -831,6 +884,7 @@ fn row_to_preset(row: &rusqlite::Row) -> rusqlite::Result<CameraPreset> {
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now()),
         thumbnail: row.get(6)?,
+        position: row.get(7)?,
     })
 }
 
@@ -1064,6 +1118,46 @@ mod tests {
     }
 
     #[test]
+    fn las_posiciones_se_pueden_ordenar() {
+        // José, 2026-12-14: editar el orden de las posiciones guardadas.
+        let db = db_en_memoria();
+        let cam = db.create_camera(camara("altar", "Altar")).unwrap();
+        let nuevo = |n: u8, nombre: &str| CameraPreset {
+            id: String::new(),
+            camera_id: cam.id.clone(),
+            preset_number: n,
+            name: nombre.to_string(),
+            description: None,
+            created_at: Utc::now(),
+            thumbnail: None,
+            position: None,
+        };
+        let general = db.create_preset(nuevo(1, "General")).unwrap();
+        let pulpito = db.create_preset(nuevo(2, "Púlpito")).unwrap();
+        let coro = db.create_preset(nuevo(3, "Coro")).unwrap();
+        let nombres = |db: &Db| db.list_presets(&cam.id).unwrap().into_iter().map(|p| p.name).collect::<Vec<_>>();
+
+        let lista = db.reorder_presets(&cam.id, &[coro.id.clone(), general.id.clone()]).unwrap();
+        // La que no se nombró queda al final.
+        assert_eq!(lista.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Coro", "General", "Púlpito"]);
+
+        // Guardar encima de una la deja en su lugar.
+        db.create_preset(nuevo(1, "Plano general")).unwrap();
+        assert_eq!(nombres(&db), ["Coro", "Plano general", "Púlpito"]);
+
+        // Una nueva va al final.
+        db.create_preset(nuevo(4, "Bautisterio")).unwrap();
+        assert_eq!(nombres(&db), ["Coro", "Plano general", "Púlpito", "Bautisterio"]);
+
+        // Ids repetidos o de otra cámara no cuentan.
+        let lista = db
+            .reorder_presets(&cam.id, &[pulpito.id.clone(), pulpito.id.clone(), "otra".into()])
+            .unwrap();
+        assert_eq!(lista[0].name, "Púlpito");
+        assert_eq!(lista.len(), 4);
+    }
+
+    #[test]
     fn presets_se_listan_en_orden_y_se_reemplazan() {
         let db = db_en_memoria();
         let cam = db.create_camera(camara("altar", "Altar")).unwrap();
@@ -1075,6 +1169,7 @@ mod tests {
             description: None,
             created_at: Utc::now(),
             thumbnail: (n == 5).then(|| "data:image/jpeg;base64,AAAA".to_string()),
+            position: None,
         };
         db.create_preset(nuevo(5, "Púlpito")).unwrap();
         let p1 = db.create_preset(nuevo(1, "General")).unwrap();
@@ -1180,6 +1275,7 @@ mod tests {
                     description: None,
                     created_at: Utc::now(),
                     thumbnail: None,
+                    position: None,
                 })
                 .unwrap();
         }

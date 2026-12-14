@@ -244,8 +244,20 @@ pub async fn save_preset(
             thumbnail: args
                 .thumbnail
                 .filter(|t| t.starts_with("data:image/") && t.len() <= MAX_THUMBNAIL_BYTES),
+            position: None,
         })
         .map_err(err)
+}
+
+/// Cambia el orden en que se ven las posiciones de una cámara (solo en la
+/// app: en la cámara siguen con su número).
+#[tauri::command]
+pub fn reorder_presets(
+    camera_id: String,
+    ids: Vec<String>,
+    state: State<AppState>,
+) -> Result<Vec<CameraPreset>, String> {
+    state.db.reorder_presets(&camera_id, &ids).map_err(err)
 }
 
 #[tauri::command]

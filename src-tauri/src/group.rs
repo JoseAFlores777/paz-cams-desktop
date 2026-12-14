@@ -210,6 +210,7 @@ fn union_of<'a>(boxes: impl Iterator<Item = &'a TrackObject>) -> TrackObject {
         w: x1 - x0,
         h: y1 - y0,
         look: None,
+        look_top: None,
     }
 }
 
@@ -469,6 +470,7 @@ mod tests {
             w: 0.1,
             h: 0.4,
             look: Some(look),
+            look_top: None,
         }
     }
 
@@ -557,7 +559,7 @@ mod tests {
     }
 
     fn caja(x: f32, w: f32, h: f32) -> TrackObject {
-        TrackObject { id: GROUP_ID, label: "person".into(), score: 1.0, x, y: 0.2, w, h, look: None }
+        TrackObject { id: GROUP_ID, label: "person".into(), score: 1.0, x, y: 0.2, w, h, look: None, look_top: None }
     }
 
     #[test]
@@ -589,7 +591,7 @@ mod tests {
     }
 
     fn alguien(y: f32, h: f32) -> TrackObject {
-        TrackObject { id: 1, label: "person".into(), score: 0.9, x: 0.45, y, w: 0.1, h, look: None }
+        TrackObject { id: 1, label: "person".into(), score: 0.9, x: 0.45, y, w: 0.1, h, look: None, look_top: None }
     }
 
     #[test]

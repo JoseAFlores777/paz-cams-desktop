@@ -195,6 +195,7 @@ pub fn run() {
             commands::export_backup,
             commands::import_backup,
             commands::delete_preset,
+            commands::reorder_presets,
             commands::start_tracker,
             commands::stop_tracker,
             commands::is_tracker_running,

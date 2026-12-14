@@ -198,7 +198,7 @@ function digitOf(code: string): number | null {
 const SHORTCUTS: [string[], string][] = [
   [["←", "↑", "→", "↓"], "Mover (con Shift, despacio)"],
   [["+", "−"], "Acercar y alejar"],
-  [["1", "…", "9"], "Ir a la posición con ese número (con Shift, despacio)"],
+  [["1", "…", "9"], "Ir a la posición en ese lugar de la lista (con Shift, despacio)"],
   [["H"], "Ir al plano seguro (si no hay, a inicio)"],
   [["S"], "Modo Suave: todo despacio"],
   [[MOD_KEY, "1", "…", "9"], "Cambiar de cámara"],
@@ -287,6 +287,9 @@ function CameraDetail({ id }: { id: string }) {
   const [gentle, toggleGentle] = useGentle(id);
   const [guide, saveGuide, setGuideLive] = useFollowGuide(id);
   const [saveDialog, setSaveDialog] = useState<SaveDialog | null>(null);
+  // Cambiando el orden de las posiciones: las tarjetas muestran flechas y
+  // no llevan la cámara.
+  const [ordering, setOrdering] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const [videoNote, setVideoNote] = useState<string | null>(null);
   const videoEl = useRef<HTMLVideoElement | null>(null);
@@ -594,9 +597,9 @@ function CameraDetail({ id }: { id: string }) {
       } else if (e.key === "s" || e.key === "S") {
         live.current.toggleGentle();
       } else if (n) {
-        // Por su número, no por su lugar en la lista: así la tecla de cada
-        // posición no cambia si se borra otra.
-        const p = live.current.presets.find((x) => x.preset_number === n);
+        // Por su lugar en la lista, como el operador las ordenó: la primera
+        // es la 1 (lo dice la tarjeta).
+        const p = live.current.presets[n - 1];
         if (p) live.current.recall(p, e.shiftKey);
       }
     };
@@ -629,10 +632,11 @@ function CameraDetail({ id }: { id: string }) {
     const num = saveDialog.target === "new" ? nextFreePreset(presets) : saveDialog.target;
     try {
       const p = await api.savePreset(camera.id, num, saveDialog.name.trim(), saveDialog.shot);
+      // Encima de una, queda en su lugar; una nueva, al final.
       setPresets((prev) =>
-        [...prev.filter((x) => x.preset_number !== num), p].sort(
-          (a, b) => a.preset_number - b.preset_number,
-        ),
+        prev.some((x) => x.preset_number === num)
+          ? prev.map((x) => (x.preset_number === num ? p : x))
+          : [...prev, p],
       );
       setSaveDialog(null);
     } catch (e) {
@@ -647,6 +651,23 @@ function CameraDetail({ id }: { id: string }) {
       });
       setSaveDialog(null);
     }
+  };
+
+  /** Corre la posición `index` un lugar (`delta` -1 antes, +1 después). */
+  const movePreset = (index: number, delta: number) => {
+    const to = index + delta;
+    if (!camera || to < 0 || to >= presets.length) return;
+    const next = [...presets];
+    [next[index], next[to]] = [next[to], next[index]];
+    setPresets(next);
+    api
+      .reorderPresets(camera.id, next.map((x) => x.id))
+      .then(setPresets)
+      .catch((e) => {
+        console.error(e);
+        setControlNote({ tone: "error", text: "No se pudo guardar el orden de las posiciones." });
+        api.listPresets(camera.id).then(setPresets).catch(console.error);
+      });
   };
 
   const deletePreset = async (p: CameraPreset) => {
@@ -667,7 +688,8 @@ function CameraDetail({ id }: { id: string }) {
       ? presets.find((p) => p.preset_number === saveDialog.target) ?? null
       : null;
   const problem = trackerError ? trackerProblem(trackerError) : null;
-  const nextNumber = nextFreePreset(presets);
+  // La nueva va al final de la lista: esa es su tecla.
+  const nextKey = presets.length + 1;
 
   return (
     <div className="page">
@@ -1124,19 +1146,72 @@ function CameraDetail({ id }: { id: string }) {
             <section className="panel presets-panel" aria-label="Posiciones guardadas">
               <div className="panel__head">
                 <h3>Posiciones</h3>
-                <button
-                  className="btn btn--small"
-                  onClick={openSave}
-                  title="Guarda adónde apunta la cámara ahora, con su zoom y una captura"
-                >
-                  <Icon name="plus" size={14} /> Guardar posición
-                </button>
+                <span className="panel__actions">
+                  {presets.length > 1 && (
+                    <button
+                      className={ordering ? "btn btn--small btn--primary" : "btn btn--small"}
+                      onClick={() => setOrdering((o) => !o)}
+                      title={ordering ? "Terminar de ordenar" : "Cambiar el orden de las posiciones (y sus teclas)"}
+                    >
+                      {ordering ? "Listo" : "Ordenar"}
+                    </button>
+                  )}
+                  {!ordering && (
+                    <button
+                      className="btn btn--small"
+                      onClick={openSave}
+                      title="Guarda adónde apunta la cámara ahora, con su zoom y una captura"
+                    >
+                      <Icon name="plus" size={14} /> Guardar posición
+                    </button>
+                  )}
+                </span>
               </div>
+              {ordering && (
+                <p className="field__hint">
+                  Usa las flechas para correr cada posición. La primera queda en la tecla 1, la segunda en la 2…
+                </p>
+              )}
               {presets.length > 0 ? (
                 <div className="preset-grid">
-                  {presets.map((p) => {
-                    const key = p.preset_number <= 9 ? p.preset_number : null;
+                  {presets.map((p, index) => {
+                    const key = index < 9 ? index + 1 : null;
                     const isSafe = safe?.id === p.id;
+                    if (ordering) {
+                      return (
+                        <div key={p.id} className="preset-card preset-card--ordering">
+                          <span className="preset-card__shot">
+                            {p.thumbnail ? (
+                              <img src={p.thumbnail} alt="" draggable={false} />
+                            ) : (
+                              <span className="preset-card__none">Sin foto</span>
+                            )}
+                            {key && <kbd className="preset-card__key">{key}</kbd>}
+                          </span>
+                          <span className="preset-card__order">
+                            <button
+                              className="btn btn--small"
+                              onClick={() => movePreset(index, -1)}
+                              disabled={index === 0}
+                              aria-label={`Poner «${p.name}» antes`}
+                              title="Antes"
+                            >
+                              ‹
+                            </button>
+                            <span className="preset-card__name">{p.name}</span>
+                            <button
+                              className="btn btn--small"
+                              onClick={() => movePreset(index, 1)}
+                              disabled={index === presets.length - 1}
+                              aria-label={`Poner «${p.name}» después`}
+                              title="Después"
+                            >
+                              ›
+                            </button>
+                          </span>
+                        </div>
+                      );
+                    }
                     return (
                       <button
                         key={p.id}
@@ -1246,7 +1321,7 @@ function CameraDetail({ id }: { id: string }) {
                 }}
               >
                 <option value="new">
-                  Una posición nueva{nextNumber <= 9 ? ` (tecla ${nextNumber})` : ""}
+                  Una posición nueva{nextKey <= 9 ? ` (tecla ${nextKey})` : ""}
                 </option>
                 {presets.map((p) => (
                   <option key={p.id} value={p.preset_number}>

@@ -137,6 +137,12 @@ const REACQUIRE_DISTANCE: f32 = 0.25;
 /// se mide también desde donde estaría si siguió caminando (hasta
 /// `REACQUIRE_AHEAD` de camino).
 const REACQUIRE_SIZE_RATIO: (f32, f32) = (0.5, 2.0);
+/// Lo mismo, si la cabeza sigue donde estaba (ver `SAME_HEAD`): detrás del
+/// púlpito se le ve del pecho para arriba, menos de la mitad.
+const REACQUIRE_CUT_RATIO: (f32, f32) = (0.3, 3.3);
+/// La cabeza está donde estaba si el borde de arriba de la caja se corrió a
+/// lo más esta fracción del alto de la caja más alta.
+const SAME_HEAD: f32 = 0.12;
 const REACQUIRE_AHEAD: Duration = Duration::from_millis(1500);
 /// Ropa ("look": histograma de colores; el parecido va de 0 a 1). Desde
 /// `LOOK_SAME` se ve como la persona seguida; por debajo de `LOOK_DIFFERENT`,
@@ -699,6 +705,22 @@ impl Appearance {
             .fold(0.0, f32::max)
     }
 
+    /// La ropa de `o` que más se parece a ella: la de siempre o, si la caja
+    /// puede ser solo la parte de arriba de la persona (detrás del púlpito),
+    /// la que mira el torso en la parte de abajo de la caja (`look_top`).
+    pub(crate) fn best<'a>(&self, o: &'a TrackObject) -> Option<&'a [f32]> {
+        match (o.look.as_deref(), o.look_top.as_deref()) {
+            (Some(l), Some(t)) if self.like(t) > self.like(l) => Some(t),
+            (Some(l), _) => Some(l),
+            (None, t) => t,
+        }
+    }
+
+    /// Cuánto se parece `o` a ella (ver `best`), o `None` sin ropa.
+    pub(crate) fn like_obj(&self, o: &TrackObject) -> Option<f32> {
+        self.best(o).map(|l| self.like(l))
+    }
+
     /// Un cuadro en que se la ve sola. `safe`: con su mismo número desde
     /// hace rato y sin nadie cerca (ver `MAX_VIEWS`); solo así se aprende una
     /// vista nueva. Devuelve si aprendió una.
@@ -1106,9 +1128,9 @@ impl Follow {
         if let Some(new) = new {
             let by_look = matches!(self.switch_to, Some((id, _)) if id == new.id);
             let model = Some(&self.look).filter(|l| l.ready());
-            let like = |o: &TrackObject| match (model, o.look.as_deref()) {
-                (Some(m), Some(l)) => format!("{:.2}", m.like(l)),
-                _ => "?".to_string(),
+            let like = |o: &TrackObject| match model.and_then(|m| m.like_obj(o)) {
+                Some(v) => format!("{v:.2}"),
+                None => "?".to_string(),
             };
             log::debug!(
                 "#{} → #{} ({}; ropa: el nuevo {}, el de antes {})",
@@ -1265,7 +1287,7 @@ impl Follow {
         }
         let model = self.look.clone();
         for o in objects.iter().filter(|o| o.label == self.label && alone(o, objects)) {
-            let Some(look) = o.look.as_deref() else { continue };
+            let Some(look) = model.best(o) else { continue };
             let seen = self.waiting.entry(o.id).or_insert_with(|| Seen {
                 since: now,
                 last: now,
@@ -1347,11 +1369,7 @@ impl Follow {
         }
         let model = Some(&self.look).filter(|l| l.ready());
         overview::pick_near(objects, &self.label, self.guide.center(), |o| {
-            !self.others.contains(&o.id)
-                && match (model, o.look.as_deref()) {
-                    (Some(m), Some(l)) => m.like(l) >= LOOK_DIFFERENT,
-                    _ => true,
-                }
+            !self.others.contains(&o.id) && model.and_then(|m| m.like_obj(o)).is_none_or(|v| v >= LOOK_DIFFERENT)
         })
     }
 
@@ -1493,21 +1511,23 @@ impl Follow {
             .filter(|o| {
                 !beside
                     || alone(o, objects)
-                    || matches!((model, &o.look), (Some(m), Some(l)) if m.like(l) >= LOOK_SAME)
+                    || model.and_then(|m| m.like_obj(o)).is_some_and(|v| v >= LOOK_SAME)
             })
             .filter(|o| {
                 let ratio = if self.last_box.h > 0.0 { o.h / self.last_box.h } else { 1.0 };
-                ratio >= REACQUIRE_SIZE_RATIO.0 && ratio <= REACQUIRE_SIZE_RATIO.1
+                // Con la cabeza a la misma altura, la caja puede ser mucho más
+                // baja (se puso detrás del púlpito) o más alta (salió de ahí).
+                let (low, high) = if self.same_head(o) { REACQUIRE_CUT_RATIO } else { REACQUIRE_SIZE_RATIO };
+                ratio >= low && ratio <= high
             })
-            .filter(|o| match (model, &o.look) {
-                (Some(m), Some(l)) => m.like(l) >= LOOK_DIFFERENT,
-                _ => true,
-            })
+            .filter(|o| model.and_then(|m| m.like_obj(o)).is_none_or(|v| v >= LOOK_DIFFERENT))
             .map(|o| {
                 let (cx, cy) = BBox::of(o).center();
                 let from_last = ((cx - lx).powi(2) + (cy - ly).powi(2)).sqrt();
                 let from_ahead = ((cx - px).powi(2) + (cy - py).powi(2)).sqrt();
-                (o, from_last.min(from_ahead))
+                // Si solo cambió el alto, la cabeza queda donde estaba.
+                let head = if self.same_head(o) { (cx - lx).abs() } else { f32::MAX };
+                (o, from_last.min(from_ahead).min(head))
             })
             .filter(|(_, d)| *d <= REACQUIRE_DISTANCE)
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -1518,6 +1538,15 @@ impl Follow {
         }
         let candidate = self.look_match(objects, &[(lx, ly), (px, py)])?;
         self.confirm(candidate)
+    }
+
+    /// Si `o` tiene la cabeza donde la tenía ella al dejar de verse (arriba
+    /// de la caja a la misma altura, ver `SAME_HEAD`): la misma persona con
+    /// menos cuerpo a la vista, o más.
+    fn same_head(&self, o: &TrackObject) -> bool {
+        let b = self.last_box;
+        let tall = b.h.max(o.h);
+        tall > 0.0 && (o.y - b.y).abs() <= SAME_HEAD * tall
     }
 
     /// Si alguien estaba junto a ella cuando dejó de verse.
@@ -1554,10 +1583,7 @@ impl Follow {
             return None;
         }
         let model = Some(&self.look).filter(|l| l.ready())?;
-        let unlike = target
-            .look
-            .as_deref()
-            .is_some_and(|l| alone(target, objects) && model.like(l) < LOOK_DIFFERENT);
+        let unlike = model.like_obj(target).is_some_and(|v| alone(target, objects) && v < LOOK_DIFFERENT);
         if !unlike {
             self.switch_to = None;
             return None;
@@ -1592,7 +1618,7 @@ impl Follow {
                         .others_look
                         .get(&o.id)
                         .is_some_and(|old| similarity(look, old) < LOOK_DIFFERENT);
-                    (!was_other || changed).then(|| (o, model.like(look)))
+                    (!was_other || changed).then(|| (o, model.like_obj(o).unwrap_or(0.0)))
                 })
                 .filter(|(_, s)| *s >= LOOK_SAME)
                 .max_by(|a, b| a.1.total_cmp(&b.1))
@@ -1624,13 +1650,14 @@ impl Follow {
         let lookalike = objects.iter().any(|o| {
             o.id != self.target_id
                 && o.label == self.label
-                && o.look.as_deref().is_some_and(|l| self.look.ready() && self.look.like(l) >= LOOK_SAME)
+                && self.look.ready()
+                && self.look.like_obj(o).is_some_and(|v| v >= LOOK_SAME)
         });
         let nobody_near = self.near.values().all(|t| now.duration_since(*t) > CROSS_MEMORY);
         let safe = !lookalike && nobody_near && now.duration_since(self.id_since) >= CROSS_MEMORY;
         for o in objects.iter().filter(|o| o.label == self.label && alone(o, objects)) {
-            let Some(look) = o.look.as_deref() else { continue };
             if o.id == self.target_id {
+                let Some(look) = self.look.best(o) else { continue };
                 if self.look.learn(look, safe, now) {
                     log::info!(
                         "Se aprendió otra vista de la ropa de #{} (ya van {})",
@@ -1639,7 +1666,8 @@ impl Follow {
                     );
                 }
             } else {
-                let like_her = self.look.ready() && self.look.like(look) >= LOOK_SAME;
+                let Some(look) = o.look.as_deref() else { continue };
+                let like_her = self.look.ready() && self.look.like_obj(o).is_some_and(|v| v >= LOOK_SAME);
                 if !like_her {
                     self.others_look.insert(o.id, look.to_vec());
                 }
@@ -1679,9 +1707,9 @@ impl Follow {
             .iter()
             .filter(|o| o.label == self.label)
             .filter_map(|o| {
-                let look = o.look.as_deref()?;
+                let like = model.like_obj(o)?;
                 let mark = if alone(o, objects) { "" } else { "*" };
-                Some(format!("#{}{} {:.2}", o.id, mark, model.like(look)))
+                Some(format!("#{}{} {:.2}", o.id, mark, like))
             })
             .collect();
         log::debug!("Ropa parecida a #{}: {}", self.target_id, parts.join(", "));
@@ -3308,7 +3336,7 @@ mod tests {
     use super::*;
 
     fn obj(id: u32, x: f32, y: f32, w: f32, h: f32) -> TrackObject {
-        TrackObject { id, label: "person".into(), score: 0.9, x, y, w, h, look: None }
+        TrackObject { id, label: "person".into(), score: 0.9, x, y, w, h, look: None, look_top: None }
     }
 
     /// Persona de 0.1 x 0.6 con el centro horizontal en `cx` y el pecho
@@ -4068,6 +4096,68 @@ mod tests {
         assert_eq!(f.phase(), Phase::Waiting);
         assert!(!f.is_moving());
         (f, roja, azul, t)
+    }
+
+    /// Sigue a la roja (#5) de pie, sola, hasta aprender su ropa; después
+    /// se pone detrás del púlpito y BoT-SORT le da otro número (#7): la caja
+    /// es menos de la mitad de alta, con la cabeza donde estaba, y la ropa que
+    /// mira el detector como siempre (`look`) cae en la cara y el cuello.
+    /// Devuelve a quién sigue al final.
+    fn detras_del_pulpito(con_look_top: bool) -> u32 {
+        let t0 = Instant::now();
+        let roja = ropa(0);
+        let cara = ropa(12);
+        let mut f = Follow::start(&[vestida(5, 0.5, &roja)], 5, None, t0).unwrap();
+        let mut t = 0;
+        for _ in 0..20 {
+            f.on_frame(&[vestida(5, 0.5, &roja)], ms(t0, t));
+            t += 33;
+        }
+        assert!(f.look.ready());
+        let mut cortada = vestida(7, 0.5, &cara);
+        cortada.h *= 0.45;
+        if con_look_top {
+            cortada.look_top = Some(roja.clone());
+        }
+        for _ in 0..30 {
+            f.on_frame(std::slice::from_ref(&cortada), ms(t0, t));
+            t += 33;
+        }
+        f.target_id()
+    }
+
+    #[test]
+    fn detras_del_pulpito_lo_sigue_reconociendo() {
+        // José, 2026-12-14: sale del púlpito y lo sigue, pero al volver detrás
+        // del púlpito ya no lo reconoce.
+        assert_eq!(detras_del_pulpito(true), 7);
+        // Sin la ropa de la parte de abajo de la caja, la caja cortada no se
+        // ve como ella: así era antes.
+        assert_eq!(detras_del_pulpito(false), 5);
+    }
+
+    #[test]
+    fn la_cabeza_en_otro_lado_no_es_ella_aunque_se_parezca_el_alto() {
+        // Una caja baja con la cabeza mucho más abajo no es ella detrás del
+        // púlpito: el alto tiene que cumplir lo de siempre. (Ropa a medio
+        // parecerse: ni claramente ella ni claramente otra.)
+        let t0 = Instant::now();
+        let roja = ropa(0);
+        let parecida = mezcla(&roja, &ropa(16));
+        let mut f = Follow::start(&[vestida(5, 0.5, &roja)], 5, None, t0).unwrap();
+        let mut t = 0;
+        for _ in 0..20 {
+            f.on_frame(&[vestida(5, 0.5, &roja)], ms(t0, t));
+            t += 33;
+        }
+        let mut sentada = vestida(8, 0.5, &parecida);
+        sentada.h *= 0.4;
+        sentada.y += 0.3;
+        for _ in 0..30 {
+            f.on_frame(std::slice::from_ref(&sentada), ms(t0, t));
+            t += 33;
+        }
+        assert_ne!(f.target_id(), 8);
     }
 
     #[test]
