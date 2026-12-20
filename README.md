@@ -336,6 +336,8 @@ En la página de una cámara, a la derecha, **Seguir a una persona**:
 
 **Enfoque** (en el panel de seguimiento): **Automático** deja la cámara como viene; **Automático estable** baja la sensibilidad del enfoque automático para que no se ponga a buscar foco por cualquier cosa (alguien que pasa delante, el zoom); **Fijo** pone el enfoque en manual y enfoca una vez al elegirlo, cada vez que termina el zoom (el tuyo o el del seguimiento) y con **Enfocar**. Se guarda por cámara en este equipo y se le vuelve a decir a la cámara al abrir su página.
 
+**Mantenimiento** (Cámaras → Actualizaciones): «Reiniciar detectores y video» deja de seguir, apaga los detectores, cierra los que hayan quedado sueltos (de una versión anterior o de un cierre de golpe) y vuelve a abrir el video de la app; opcionalmente limpia la caché del detector. La transmisión sale de las cámaras y no se corta. Después se enciende el detector en cada cámara.
+
 ### Personas: nombres y dejar de seguir
 
 Con el detector encendido, el panel **Personas** (debajo de «Seguir personas», o la tecla **P** para mostrarlo u ocultarlo) lista a quienes ve el detector, cada una con el **número** que sale en su caja sobre el video. Arriba van las que se siguen (en amarillo) y después las demás, de izquierda a derecha como se ven.

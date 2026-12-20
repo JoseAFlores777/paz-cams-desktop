@@ -193,6 +193,13 @@ export interface UpdateInfo {
   published_at: string | null;
 }
 
+/** Lo que hizo «Reiniciar detectores y video». */
+export interface MaintenanceSummary {
+  detectors: number;
+  strays: number;
+  cache_cleared: boolean;
+}
+
 /** En qué va la actualización (evento "update-status" y `update_status`). */
 export interface UpdateStatus {
   /** "ready": ya bajada, espera a que se toque reiniciar. */

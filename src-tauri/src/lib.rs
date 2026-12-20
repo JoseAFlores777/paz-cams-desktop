@@ -225,6 +225,7 @@ pub fn run() {
             commands::discover_cameras,
             commands::check_update,
             commands::update_status,
+            commands::reset_detectors,
             commands::download_update,
             commands::apply_update,
             commands::startup_notice,

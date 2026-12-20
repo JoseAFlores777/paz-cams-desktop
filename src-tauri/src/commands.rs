@@ -694,6 +694,59 @@ pub async fn restart_video(
     Ok(())
 }
 
+/// Lo que hizo «Reiniciar detectores y video».
+#[derive(Debug, Clone, Serialize)]
+pub struct MaintenanceSummary {
+    /// Detectores que la app tenía encendidos.
+    pub detectors: usize,
+    /// Procesos que quedaban sueltos (del detector o del video) y se cerraron.
+    pub strays: usize,
+    /// Si se borró la caché del detector.
+    pub cache_cleared: bool,
+}
+
+/// Mantenimiento (José, 2026-12-20: «en la parte de las actualizaciones
+/// limpiar caché o limpiar controladores»): suelta todo seguimiento, apaga
+/// los detectores, cierra los que hayan quedado sueltos (de una versión
+/// anterior, de un cierre de golpe, los dos detectores de la 0.3.5) y el
+/// video que haya quedado suelto, borra la caché del detector si se pide
+/// (la de fuentes de matplotlib: el próximo arranque tarda ~10 s más) y
+/// vuelve a abrir el video. Los detectores se encienden de nuevo desde cada
+/// cámara. No toca los controladores de Windows ni la base.
+#[tauri::command]
+pub async fn reset_detectors(
+    clear_cache: bool,
+    app: AppHandle,
+    tracker: State<'_, TrackerManager>,
+    go2rtc: State<'_, Go2rtcManager>,
+    auto: State<'_, AutoTracker>,
+    state: State<'_, AppState>,
+) -> Result<MaintenanceSummary, String> {
+    log::info!("Mantenimiento: reiniciar detectores y video (caché: {clear_cache})");
+    auto.release_all().await;
+    let detectors = tracker.running_count();
+    tracker.stop_all().await;
+    let mut strays = tracker.kill_strays().await;
+    go2rtc.stop();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+        let exe = dir.join(if cfg!(windows) { "go2rtc.exe" } else { "go2rtc" });
+        let exe = exe.to_string_lossy().into_owned();
+        strays += tauri::async_runtime::spawn_blocking(move || crate::tracker::kill_started_from(&exe))
+            .await
+            .unwrap_or(0);
+    }
+    let mut cache_cleared = false;
+    if clear_cache {
+        let cache = state.app_data.join("matplotlib");
+        cache_cleared = !cache.exists() || std::fs::remove_dir_all(&cache).is_ok();
+    }
+    let cams = state.db.list_cameras().map_err(err)?;
+    go2rtc.restart(&cams).await.map_err(err)?;
+    let _ = app.emit("streams-restarted", ());
+    log::info!("Mantenimiento listo: {detectors} detectores, {strays} sueltos cerrados");
+    Ok(MaintenanceSummary { detectors, strays, cache_cleared })
+}
+
 #[tauri::command]
 pub async fn reload_streams(
     go2rtc: State<'_, crate::go2rtc::Go2rtcManager>,

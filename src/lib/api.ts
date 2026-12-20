@@ -15,6 +15,7 @@ import type {
   StartupNotice,
   UpdateInfo,
   UpdateStatus,
+  MaintenanceSummary,
   Webcam,
 } from "../types";
 
@@ -190,6 +191,9 @@ export const api = {
   // Actualizaciones
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
   updateStatus: () => invoke<UpdateStatus>("update_status"),
+  /** Apaga los detectores, cierra los que quedaron sueltos, (opcional) borra
+   *  la caché del detector y vuelve a abrir el video. */
+  resetDetectors: (clearCache: boolean) => invoke<MaintenanceSummary>("reset_detectors", { clearCache }),
   /** Empieza a bajar la versión nueva en segundo plano (vuelve enseguida). */
   downloadUpdate: () => invoke<void>("download_update"),
   /** Instala la versión ya bajada, con un punto de restauración con

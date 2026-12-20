@@ -1351,3 +1351,5 @@ kbd {
   .new-version--ready .new-version__text { display: none; }
   .new-version--ready .new-version__btn { padding: 4px; }
 }
+.update__maintenance { display: flex; flex-direction: column; gap: var(--s2); margin-top: var(--s4); }
+.update__maintenance h4 { margin: 0; font-size: var(--fs-md); font-weight: 600; }

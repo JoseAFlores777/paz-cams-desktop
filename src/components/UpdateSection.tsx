@@ -26,6 +26,29 @@ export function UpdateSection() {
   const [error, setError] = useState<string | null>(null);
   const [points, setPoints] = useState<RestorePoint[]>([]);
   const [restoring, setRestoring] = useState<RestorePoint | null>(null);
+  const [resetAsk, setResetAsk] = useState(false);
+  const [clearCache, setClearCache] = useState(true);
+  const [resetting, setResetting] = useState(false);
+  const [resetNote, setResetNote] = useState<string | null>(null);
+
+  const reset = async () => {
+    setResetting(true);
+    setResetNote(null);
+    try {
+      const r = await api.resetDetectors(clearCache);
+      const parts = [
+        r.detectors ? `se apagaron ${r.detectors} detector${r.detectors === 1 ? "" : "es"}` : "no había detectores encendidos",
+        r.strays ? `se cerraron ${r.strays} proceso${r.strays === 1 ? "" : "s"} que habían quedado sueltos` : "no había procesos sueltos",
+        clearCache && (r.cache_cleared ? "se borró la caché" : "no se pudo borrar la caché"),
+      ].filter(Boolean);
+      setResetNote(`Listo: ${parts.join(", ")}. El video se volvió a abrir; enciende el detector en cada cámara.`);
+      setResetAsk(false);
+    } catch (e) {
+      setResetNote(`No se pudo completar: ${String(e)}`);
+    } finally {
+      setResetting(false);
+    }
+  };
   const { hash } = useLocation();
   const info = status?.info ?? null;
   const phase = status?.phase ?? "idle";
@@ -120,6 +143,51 @@ export function UpdateSection() {
           <Icon name="search" /> {phase === "checking" ? "Buscando…" : "Buscar actualizaciones"}
         </button>
       </div>
+
+      <div className="update__maintenance">
+        <h4>Mantenimiento</h4>
+        <p className="hint">
+          Si el seguimiento se porta raro (la caja cambia de número sola, tocar a alguien no lo toma) o el video no
+          vuelve: apaga los detectores, cierra los que hayan quedado sueltos y vuelve a abrir el video. No toca
+          cámaras, posiciones ni ajustes.
+        </p>
+        <div className="settings-section__actions">
+          <button className="btn" onClick={() => setResetAsk(true)} disabled={resetting}>
+            <Icon name="update" /> Reiniciar detectores y video
+          </button>
+        </div>
+        {resetNote && (
+          <p className="hint" role="status">
+            {resetNote}
+          </p>
+        )}
+      </div>
+
+      {resetAsk && (
+        <Modal
+          title="¿Reiniciar detectores y video?"
+          onClose={() => !resetting && setResetAsk(false)}
+          actions={
+            <>
+              <button className="btn" onClick={() => setResetAsk(false)} disabled={resetting}>
+                Cancelar
+              </button>
+              <button className="btn btn--primary" onClick={reset} disabled={resetting}>
+                {resetting ? "Reiniciando…" : "Reiniciar"}
+              </button>
+            </>
+          }
+        >
+          <p>
+            Se deja de seguir, se apagan los detectores y el video de la app se corta unos segundos. La
+            transmisión sale de las cámaras: no se corta. Después enciende el detector en cada cámara.
+          </p>
+          <label className="check">
+            <input type="checkbox" checked={clearCache} onChange={(e) => setClearCache(e.target.checked)} />
+            Limpiar también la caché del detector (el próximo arranque tarda unos segundos más)
+          </label>
+        </Modal>
+      )}
 
       {points.length > 0 && (
         <details className="update__points">

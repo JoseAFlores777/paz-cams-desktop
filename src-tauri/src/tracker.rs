@@ -489,6 +489,24 @@ impl TrackerManager {
         }
     }
 
+    /// Cierra los detectores que corren desde la carpeta del detector de
+    /// esta app pero que la app no lleva (quedaron de una versión anterior,
+    /// de un cierre de golpe o de los dos detectores de la 0.3.5). Antes hay
+    /// que llamar `stop_all`: los que lleva la app también caerían. Devuelve
+    /// cuántos cerró.
+    pub async fn kill_strays(&self) -> usize {
+        let Some(dir) = self.exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) else {
+            return 0;
+        };
+        let prefix = format!("{}{}", dir.to_string_lossy(), std::path::MAIN_SEPARATOR);
+        tauri::async_runtime::spawn_blocking(move || kill_started_from(&prefix)).await.unwrap_or(0)
+    }
+
+    /// Cuántos detectores lleva la app encendidos.
+    pub fn running_count(&self) -> usize {
+        self.inner.lock().processes.len()
+    }
+
     pub fn is_running(&self, camera_id: &str) -> bool {
         self.inner.lock().processes.contains_key(camera_id)
     }
@@ -540,6 +558,50 @@ async fn terminate(child: CommandChild) {
         }
     }
     let _ = child.kill();
+}
+
+/// Cierra a la fuerza los procesos cuyo ejecutable empieza con `prefix` (una
+/// carpeta con su separador al final, o la ruta de un ejecutable). Devuelve
+/// cuántos. Windows: con PowerShell.
+#[cfg(windows)]
+pub fn kill_started_from(prefix: &str) -> usize {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let d = prefix.replace('\'', "''");
+    let script = format!(
+        "$d = '{d}'; $n = 0; \
+         Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }} | \
+         ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $n++ }}; $n"
+    );
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Mac y Linux: `pkill -f` con la ruta.
+#[cfg(not(windows))]
+pub fn kill_started_from(prefix: &str) -> usize {
+    let pattern = format!("^{}", regex_escape(prefix));
+    let count = std::process::Command::new("pgrep")
+        .args(["-f", &pattern])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
+        .unwrap_or(0);
+    if count > 0 {
+        let _ = std::process::Command::new("pkill").args(["-9", "-f", &pattern]).output();
+    }
+    count
+}
+
+#[cfg(not(windows))]
+fn regex_escape(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| if "\\.^$|?*+()[]{}".contains(c) { vec!['\\', c] } else { vec![c] })
+        .collect()
 }
 
 /// En Windows no hay SIGTERM: taskkill /T cierra el lanzador y sus hijos.
