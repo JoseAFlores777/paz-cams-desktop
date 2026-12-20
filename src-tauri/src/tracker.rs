@@ -8,7 +8,7 @@
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::path::BaseDirectory;
@@ -150,6 +150,13 @@ pub struct TrackerManager {
 struct Inner {
     /// camera.id -> CommandChild (de tauri-plugin-shell)
     processes: HashMap<String, CommandChild>,
+    /// camera.id de los detectores que se están lanzando: así dos
+    /// «Detectar personas» seguidos no lanzan dos detectores para la misma
+    /// cámara (José, 2026-12-20, video con la 0.3.5: la caja de quien se
+    /// seguía pasaba de amarilla a azul varias veces por segundo, perdía al
+    /// predicador y tocarlo no lo tomaba; dos detectores de la misma cámara
+    /// le dan números distintos a la misma persona y se turnan los cuadros).
+    starting: HashSet<String>,
     /// camera.id -> dónde detecta su detector (llega con "started"), para
     /// mostrarlo al abrir la cámara con el detector ya prendido.
     devices: HashMap<String, TrackerDevice>,
@@ -163,6 +170,7 @@ impl TrackerManager {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 processes: HashMap::new(),
+                starting: HashSet::new(),
                 devices: HashMap::new(),
                 bus: tx,
             })),
@@ -176,14 +184,23 @@ impl TrackerManager {
     }
 
     pub async fn start(&self, camera: &Camera) -> Result<()> {
-        if self.is_running(&camera.id) {
-            log::info!("Tracker para {} ya está corriendo", camera.slug);
-            return Ok(());
+        // Ver y reservar en el mismo candado: entre ver que no corre y
+        // anotarlo pasa el lanzamiento del proceso (en Windows, con el
+        // antivirus mirando la carpeta del detector, puede tardar), y un
+        // segundo pedido en ese rato lanzaba otro.
+        {
+            let mut inner = self.inner.lock();
+            if inner.processes.contains_key(&camera.id) || !inner.starting.insert(camera.id.clone()) {
+                log::info!("Tracker para {} ya está corriendo", camera.slug);
+                return Ok(());
+            }
         }
         let rtsp_path = tracking_rtsp_path(&camera.rtsp_path);
         let rtsp_url = build_rtsp_url(camera, rtsp_path);
         log::info!("Lanzando tracker para {} (stream {})", camera.slug, rtsp_path);
-        self.spawn(&camera.id, &camera.slug, vec!["--rtsp".into(), rtsp_url]).await
+        let result = self.spawn(&camera.id, &camera.slug, vec!["--rtsp".into(), rtsp_url]).await;
+        self.inner.lock().starting.remove(&camera.id);
+        result
     }
 
     /// El detector de la cámara fija (ver `overview.rs`): por NDI o RTSP, y
@@ -304,7 +321,12 @@ impl TrackerManager {
         // Se registra antes de leer su salida: si el proceso muere enseguida,
         // el aviso de Terminated tiene que encontrarlo para sacarlo del mapa.
         let pid = child.pid();
-        self.inner.lock().processes.insert(id.clone(), child);
+        // Si de algún modo ya había otro para esta cámara, se cierra: dos a
+        // la vez se turnan los cuadros con números distintos.
+        if let Some(old) = self.inner.lock().processes.insert(id.clone(), child) {
+            log::warn!("Ya había un detector para {slug}: se cierra el anterior");
+            tokio::spawn(terminate(old));
+        }
 
         let inner = self.inner.clone();
         let bus = self.inner.lock().bus.clone();
@@ -341,6 +363,11 @@ impl TrackerManager {
                         let raw = String::from_utf8_lossy(&bytes);
                         let line = raw.trim();
                         if line.is_empty() {
+                            continue;
+                        }
+                        // Un detector que ya no es el de esta cámara (lo
+                        // reemplazó otro) no habla por ella.
+                        if inner.lock().processes.get(&id).map(|c| c.pid()) != Some(pid) {
                             continue;
                         }
                         match serde_json::from_str::<TrackerMessage>(line) {
@@ -411,11 +438,21 @@ impl TrackerManager {
                         );
                         // Solo se saca si sigue siendo este proceso: si lo
                         // detuvieron y arrancaron otro, el nuevo se queda.
-                        {
+                        // Si otro lo reemplazó, el que sigue corriendo es la
+                        // cámara: no se avisa que se detuvo.
+                        let replaced = {
                             let mut inner = inner.lock();
-                            if inner.processes.get(&id).map(|c| c.pid()) == Some(pid) {
-                                inner.processes.remove(&id);
+                            match inner.processes.get(&id).map(|c| c.pid()) {
+                                Some(p) if p == pid => {
+                                    inner.processes.remove(&id);
+                                    false
+                                }
+                                Some(_) => true,
+                                None => false,
                             }
+                        };
+                        if replaced {
+                            break;
                         }
                         if let Some(code) = payload.code.filter(|c| *c != 0) {
                             if !reported_error {

@@ -311,6 +311,9 @@ function CameraDetail({ id }: { id: string }) {
   const [cameras, setCameras] = useState<Camera[]>([]);
   const [presets, setPresets] = useState<CameraPreset[]>([]);
   const [trackerOn, setTrackerOn] = useState(false);
+  // Encendiéndolo: el botón no se puede volver a tocar (dos toques seguidos
+  // lanzaban dos detectores en la 0.3.5).
+  const [trackerStarting, setTrackerStarting] = useState(false);
   // El tracker tarda unos segundos en cargar el modelo y abrir el RTSP:
   // "started" llega cuando ya está detectando.
   const [trackerReady, setTrackerReady] = useState(false);
@@ -474,13 +477,17 @@ function CameraDetail({ id }: { id: string }) {
       setTrackerOn(false);
       setTrackerReady(false);
     } else {
+      if (trackerStarting) return;
       setTrackerError(null);
       setTrackerReady(false);
+      setTrackerStarting(true);
       try {
         await api.startTracker(camera.id);
         setTrackerOn(true);
       } catch (e) {
         setTrackerError(String(e));
+      } finally {
+        setTrackerStarting(false);
       }
     }
   };
@@ -1085,8 +1092,12 @@ function CameraDetail({ id }: { id: string }) {
                 {!showHelp && (
                   <p className="panel__lead">Enciende el detector y toca a una persona: la cámara la sigue sola.</p>
                 )}
-                <button className="btn btn--primary btn--big btn--block" onClick={toggleTracker}>
-                  <Icon name="play" /> Detectar personas
+                <button
+                  className="btn btn--primary btn--big btn--block"
+                  onClick={toggleTracker}
+                  disabled={trackerStarting}
+                >
+                  <Icon name="play" /> {trackerStarting ? "Encendiendo…" : "Detectar personas"}
                 </button>
               </>
             ) : following && follow ? (
