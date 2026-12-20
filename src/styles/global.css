@@ -38,6 +38,11 @@
   --ok: #34d399;
   --danger: #f87171;
   --danger-strong: #dc2626;
+  /* Guías de encuadre sobre el video: blanco tenue con un borde oscuro, que
+     se ve sobre lo claro y lo oscuro sin tapar la imagen. */
+  --guide-line: rgba(255, 255, 255, 0.5);
+  --guide-line-soft: rgba(255, 255, 255, 0.28);
+  --guide-shadow: rgba(0, 0, 0, 0.45);
 
   --radius-sm: 4px;
   --radius: 6px;
@@ -1064,6 +1069,104 @@ kbd {
   pointer-events: none;
   z-index: 2;
 }
+
+/* ========== GUÍAS DE ENCUADRE ==========
+   Solo en la interfaz (tecla G): la transmisión sale de la cámara, no de
+   aquí. Debajo de las cajas y del cuadro guía, y sin tomar el mouse. */
+.frame-guides { position: absolute; inset: 0; pointer-events: none; }
+.frame-guides__line { position: absolute; background: var(--guide-line); }
+.frame-guides__line--v { top: 0; bottom: 0; width: 1px; margin-left: -0.5px; box-shadow: 1px 0 0 var(--guide-shadow); }
+.frame-guides__line--h { left: 0; right: 0; height: 1px; margin-top: -0.5px; box-shadow: 0 1px 0 var(--guide-shadow); }
+.frame-guides__line--grid { background: var(--guide-line-soft); box-shadow: none; }
+.frame-guides__line--center.frame-guides__line--v {
+  background: repeating-linear-gradient(to bottom, var(--guide-line) 0 6px, transparent 6px 12px);
+}
+.frame-guides__line--center.frame-guides__line--h {
+  background: repeating-linear-gradient(to right, var(--guide-line) 0 6px, transparent 6px 12px);
+}
+.frame-guides__cross {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 22px;
+  height: 22px;
+  margin: -11px 0 0 -11px;
+  border: 1px solid var(--guide-line);
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--guide-shadow);
+}
+.frame-guides__safe {
+  position: absolute;
+  border: 1px dashed var(--guide-line);
+}
+.frame-guides__safe--title { border-style: solid; border-color: var(--guide-line-soft); }
+.frame-guides__safe span {
+  position: absolute;
+  right: 4px;
+  bottom: 2px;
+  color: var(--guide-line);
+  font-size: 10px;
+  text-shadow: 0 0 2px #000;
+}
+.frame-guides__safe--title span { bottom: auto; top: 2px; }
+.frame-guides__ruler { position: absolute; }
+.frame-guides__ruler--top { top: 0; left: 0; right: 0; height: 18px; }
+.frame-guides__ruler--bottom { bottom: 0; left: 0; right: 0; height: 18px; }
+.frame-guides__ruler--left { top: 0; bottom: 0; left: 0; width: 18px; }
+.frame-guides__ruler--right { top: 0; bottom: 0; right: 0; width: 18px; }
+.frame-guides__tick { position: absolute; background: var(--guide-line); box-shadow: 0 0 0 1px var(--guide-shadow); }
+.frame-guides__ruler--top .frame-guides__tick,
+.frame-guides__ruler--bottom .frame-guides__tick { width: 1px; margin-left: -0.5px; height: 4px; }
+.frame-guides__ruler--left .frame-guides__tick,
+.frame-guides__ruler--right .frame-guides__tick { height: 1px; margin-top: -0.5px; width: 4px; }
+.frame-guides__ruler--top .frame-guides__tick { top: 0; }
+.frame-guides__ruler--bottom .frame-guides__tick { bottom: 0; }
+.frame-guides__ruler--left .frame-guides__tick { left: 0; }
+.frame-guides__ruler--right .frame-guides__tick { right: 0; }
+.frame-guides__ruler--top .frame-guides__tick--1,
+.frame-guides__ruler--bottom .frame-guides__tick--1 { height: 7px; }
+.frame-guides__ruler--left .frame-guides__tick--1,
+.frame-guides__ruler--right .frame-guides__tick--1 { width: 7px; }
+.frame-guides__ruler--top .frame-guides__tick--2,
+.frame-guides__ruler--bottom .frame-guides__tick--2 { height: 11px; }
+.frame-guides__ruler--left .frame-guides__tick--2,
+.frame-guides__ruler--right .frame-guides__tick--2 { width: 11px; }
+.frame-guides__tick em {
+  position: absolute;
+  font-style: normal;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--text);
+  text-shadow: 0 0 2px #000, 0 0 2px #000;
+  white-space: nowrap;
+}
+.frame-guides__ruler--top .frame-guides__tick em { top: 12px; left: 3px; }
+.frame-guides__ruler--left .frame-guides__tick em { left: 13px; top: 2px; }
+
+/* El botón «Guías» y su lista. */
+.guides-control { position: relative; display: inline-flex; }
+.guides-control__main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.guides-control__more { border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none; padding: 4px 6px; }
+.guides-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  width: 280px;
+  padding: var(--s3);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  font-size: var(--fs-sm);
+}
+.guides-menu__option { display: flex; align-items: center; gap: var(--s2); color: var(--text-2); cursor: pointer; }
+.guides-menu__option--grid { justify-content: space-between; cursor: default; }
+.guides-menu__option--grid .segmented button { padding: 3px 7px; font-size: var(--fs-xs); }
+.guides-menu__note { margin: 0; color: var(--text-3); font-size: var(--fs-xs); }
 
 /* ========== PANTALLAS BAJITAS ========== */
 @media (max-height: 720px) {

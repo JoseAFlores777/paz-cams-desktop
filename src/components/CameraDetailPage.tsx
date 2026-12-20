@@ -20,6 +20,7 @@ import type {
   TrackerMessage,
 } from "../types";
 import { DEFAULT_GUIDE, GuideBox, clampGuide } from "./GuideBox";
+import { FrameGuideControls, FrameGuideLayer, useFrameGuides } from "./FrameGuides";
 import { Icon } from "./Icon";
 import { Modal, isTypingOrModal } from "./Modal";
 import { PtzJoystick } from "./PtzJoystick";
@@ -201,6 +202,7 @@ const SHORTCUTS: [string[], string][] = [
   [["1", "…", "9"], "Ir a la posición en ese lugar de la lista (con Shift, despacio)"],
   [["H"], "Ir al plano seguro (si no hay, a inicio)"],
   [["S"], "Modo Suave: todo despacio"],
+  [["G"], "Mostrar u ocultar las guías de encuadre (no salen en la transmisión)"],
   [[MOD_KEY, "1", "…", "9"], "Cambiar de cámara"],
   [["Esc"], "Dejar de seguir"],
   [[`${MOD_KEY} + clic`], "Agregar o quitar a alguien del encuadre (también con el + de su caja)"],
@@ -286,6 +288,7 @@ function CameraDetail({ id }: { id: string }) {
   const [lostAfter, setLostAfter] = useLostAfter(id);
   const [gentle, toggleGentle] = useGentle(id);
   const [guide, saveGuide, setGuideLive] = useFollowGuide(id);
+  const [frameGuides, updateFrameGuides, toggleFrameGuides] = useFrameGuides();
   const [saveDialog, setSaveDialog] = useState<SaveDialog | null>(null);
   // Cambiando el orden de las posiciones: las tarjetas muestran flechas y
   // no llevan la cámara.
@@ -533,9 +536,11 @@ function CameraDetail({ id }: { id: string }) {
   // las flechas apretadas) cada vez que cambia algo.
   const live = useRef({
     presets, cameras, following, gentle, releaseFollow, recall, goHome, reportControl, toggleGentle, navigate,
+    toggleFrameGuides,
   });
   live.current = {
     presets, cameras, following, gentle, releaseFollow, recall, goHome, reportControl, toggleGentle, navigate,
+    toggleFrameGuides,
   };
   useEffect(() => {
     if (!camera) return;
@@ -573,6 +578,11 @@ function CameraDetail({ id }: { id: string }) {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "Escape") {
         if (live.current.following) live.current.releaseFollow();
+        return;
+      }
+      // Las guías valen también para una cámara que no se mueve.
+      if (e.key === "g" || e.key === "G") {
+        if (!e.repeat) live.current.toggleFrameGuides();
         return;
       }
       if (!camera.ptz_enabled) return;
@@ -710,6 +720,7 @@ function CameraDetail({ id }: { id: string }) {
           )}
         </div>
         <div className="page__actions">
+          <FrameGuideControls guides={frameGuides} onChange={updateFrameGuides} onToggle={toggleFrameGuides} />
           {camera.ptz_enabled && (
             <button
               className="btn btn--small toggle"
@@ -744,6 +755,7 @@ function CameraDetail({ id }: { id: string }) {
           <div className="detail__stage">
             <div className="detail__video" id="ptz-stage">
               <WebRtcPlayer slug={camera.slug} videoRef={videoEl} canRestart />
+              <FrameGuideLayer guides={frameGuides} />
               {boxes.map((o) => {
                 const isTarget = following && members.includes(o.id);
                 const kind = o.label === "person" ? null : labelOf(o.label);
@@ -914,6 +926,9 @@ function CameraDetail({ id }: { id: string }) {
                         <kbd>S</kbd> Modo Suave
                       </li>
                       <li>
+                        <kbd>G</kbd> Guías
+                      </li>
+                      <li>
                         <kbd>Shift</kbd> Despacio
                       </li>
                     </ul>
@@ -966,6 +981,11 @@ function CameraDetail({ id }: { id: string }) {
                     pierde de vista a quien sigue.
                   </li>
                   <li>Con la cámara al aire, enciende «Suave»: todo se mueve despacio.</li>
+                  <li>
+                    «Guías» (tecla G) pone tercios, cuadrícula, centro, márgenes seguros y reglas sobre el
+                    video, para encuadrar. Solo las ves tú: no salen en la transmisión ni en la foto de las
+                    posiciones. La flecha de al lado elige cuáles se ven.
+                  </li>
                   <li>
                     Si hay una cámara fija (en Cámaras) y esta cámara está calibrada con ella, al perder a
                     alguien va adonde la ve la cámara fija, y se le puede apuntar tocando a alguien en la vista

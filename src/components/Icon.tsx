@@ -48,6 +48,13 @@ const PATHS = {
   save: <path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19h14" />,
   upload: <path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 19h14" />,
   update: <path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4" />,
+  grid: (
+    <>
+      <rect x="3" y="4.5" width="18" height="15" rx="1.5" />
+      <path d="M9 4.5v15M15 4.5v15M3 9.5h18M3 14.5h18" />
+    </>
+  ),
+  chevron: <path d="m6 9 6 6 6-6" />,
   snap: (
     <>
       <path d="M3.5 8.5A1.5 1.5 0 0 1 5 7h2.5L9 5h6l1.5 2H19a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5v-9Z" />
