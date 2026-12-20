@@ -1395,3 +1395,14 @@ kbd {
   background: rgba(0, 0, 0, 0.8); border: 1px solid rgba(var(--brand-rgb), 0.6);
   color: var(--text); font-size: var(--fs-sm);
 }
+
+/* Ordenar las posiciones arrastrándolas (`useDragOrder`). */
+.preset-item--dragging { opacity: 0.4; }
+.preset-item--drop-before::before,
+.preset-item--drop-after::after {
+  content: ""; position: absolute; top: 0; bottom: 0; width: 3px; z-index: 3;
+  border-radius: 2px; background: rgb(var(--brand-rgb));
+}
+.preset-item--drop-before::before { left: -6px; }
+.preset-item--drop-after::after { right: -6px; }
+body:has(.preset-item--dragging) { cursor: grabbing; user-select: none; }

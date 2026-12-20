@@ -28,6 +28,7 @@ import { Icon } from "./Icon";
 import { Modal, isTypingOrModal } from "./Modal";
 import { PtzJoystick } from "./PtzJoystick";
 import { useCameraHealth } from "../hooks/useCameraHealth";
+import { useDragOrder } from "../hooks/useDragOrder";
 import { useFollowState, useTrackerEvents, useTracks } from "../hooks/useTrackerEvents";
 import { OverviewPanel } from "./OverviewPanel";
 import { PresetEditor } from "./PresetEditor";
@@ -760,11 +761,14 @@ function CameraDetail({ id }: { id: string }) {
   };
 
   /** Corre la posición `index` un lugar (`delta` -1 antes, +1 después). */
-  const movePreset = (index: number, delta: number) => {
-    const to = index + delta;
-    if (!camera || to < 0 || to >= presets.length) return;
+  const movePreset = (index: number, delta: number) => movePresetTo(index, index + delta);
+
+  /** Lleva la posición `from` al lugar `to` (las de en medio se corren). */
+  const movePresetTo = (from: number, to: number) => {
+    if (!camera || to < 0 || to >= presets.length || from === to) return;
     const next = [...presets];
-    [next[index], next[to]] = [next[to], next[index]];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
     setPresets(next);
     api
       .reorderPresets(camera.id, next.map((x) => x.id))
@@ -775,6 +779,8 @@ function CameraDetail({ id }: { id: string }) {
         api.listPresets(camera.id).then(setPresets).catch(console.error);
       });
   };
+
+  const presetDrag = useDragOrder(movePresetTo);
 
   const deletePreset = async (p: CameraPreset) => {
     try {
@@ -1367,6 +1373,7 @@ function CameraDetail({ id }: { id: string }) {
               {ordering && (
                 <p className="field__hint">
                   Usa las flechas para correr cada posición. La primera queda en la tecla 1, la segunda en la 2…
+                  También puedes arrastrarlas sin entrar aquí.
                 </p>
               )}
               {presets.length > 0 ? (
@@ -1410,12 +1417,29 @@ function CameraDetail({ id }: { id: string }) {
                       );
                     }
                     return (
-                      <div key={p.id} className="preset-item">
+                      <div
+                        key={p.id}
+                        data-drag-index={index}
+                        onPointerDown={presetDrag.start(index)}
+                        className={[
+                          "preset-item",
+                          presetDrag.drag?.from === index ? "preset-item--dragging" : "",
+                          presetDrag.drag && presetDrag.drag.over === index && presetDrag.drag.from !== index
+                            ? presetDrag.drag.from < index
+                              ? "preset-item--drop-after"
+                              : "preset-item--drop-before"
+                            : "",
+                        ].join(" ")}
+                      >
                       <button
                         className={isSafe ? "preset-card preset-card--safe" : "preset-card"}
-                        onClick={(e) => recall(p, e.shiftKey)}
+                        draggable={false}
+                        onClick={(e) => {
+                          if (presetDrag.consumeClick()) return;
+                          recall(p, e.shiftKey);
+                        }}
                         title={[
-                          `Ir a «${p.name}»`,
+                          `Ir a «${p.name}» (arrástrala para cambiar el orden)`,
                           key ? `(tecla ${key}; con Shift, despacio)` : "(con Shift, despacio)",
                           isSafe ? "· Es el plano seguro" : "",
                           p.thumbnail ? "" : "· Sin foto: ve a la posición y guárdala encima para tomarla",
