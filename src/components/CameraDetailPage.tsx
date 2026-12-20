@@ -3,8 +3,11 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { api } from "../lib/api";
 import { labelOf } from "../lib/labels";
 import {
+  type FocusMode,
   LOST_AFTER_CHOICES,
   MOD_KEY,
+  focusKey,
+  readFocus,
   gentleKey,
   guideKey,
   lostAfterKey,
@@ -70,6 +73,36 @@ function useGentle(cameraId: string) {
     });
   }, [key]);
   return [value, toggle] as const;
+}
+
+/** Cómo enfoca la cámara (ver `FocusMode`), por cámara en este equipo. Al
+ *  abrir la página se le vuelve a decir a la cámara (salvo el automático de
+ *  fábrica, que no se toca si nadie lo cambió): así queda igual aunque se
+ *  haya reiniciado, y el seguimiento sabe si tiene que enfocar después del
+ *  zoom. */
+function useFocusMode(cameraId: string, enabled: boolean) {
+  const [mode, setMode] = useState<FocusMode>(() => readFocus(cameraId));
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    const saved = readFocus(cameraId);
+    if (saved !== "auto") api.setFocusMode(cameraId, saved).catch((e) => setError(String(e)));
+  }, [cameraId, enabled]);
+  const change = useCallback(
+    (next: FocusMode) => {
+      setMode(next);
+      setError(null);
+      if (next === "auto") localStorage.removeItem(focusKey(cameraId));
+      else localStorage.setItem(focusKey(cameraId), next);
+      api.setFocusMode(cameraId, next).catch((e) => setError(String(e)));
+    },
+    [cameraId],
+  );
+  const now = useCallback(() => {
+    setError(null);
+    api.focusNow(cameraId).catch((e) => setError(String(e)));
+  }, [cameraId]);
+  return { mode, change, now, error };
 }
 
 /** Cuadro guía del seguimiento, por cámara en este equipo (como el plano
@@ -309,6 +342,7 @@ function CameraDetail({ id }: { id: string }) {
   const followingRef = useRef(following);
   followingRef.current = following;
   const people = usePeopleNames(camera?.slug ?? "", follow);
+  const focus = useFocusMode(id, !!camera?.ptz_enabled);
   const [peopleOpen, setPeopleOpen] = useState(readPeopleOpen);
   const togglePeople = useCallback(() => {
     setPeopleOpen((v) => {
@@ -1136,6 +1170,39 @@ function CameraDetail({ id }: { id: string }) {
                   Adónde va con Inicio, con «Toma segura» y si pierde de vista a quien sigue.
                 </span>
               </label>
+            )}
+
+            {camera.ptz_enabled && (
+              <div className="field">
+                <label htmlFor="focus-mode">Enfoque</label>
+                <div className="focus-row">
+                  <select
+                    id="focus-mode"
+                    value={focus.mode}
+                    onChange={(e) => {
+                      focus.change(e.target.value as FocusMode);
+                      e.currentTarget.blur();
+                    }}
+                  >
+                    <option value="auto">Automático (como viene la cámara)</option>
+                    <option value="stable">Automático estable</option>
+                    <option value="fixed">Fijo</option>
+                  </select>
+                  {focus.mode === "fixed" && (
+                    <button className="btn btn--small" onClick={focus.now} title="Enfocar una vez ahora">
+                      Enfocar
+                    </button>
+                  )}
+                </div>
+                <span className="field__hint">
+                  {focus.mode === "stable"
+                    ? "Busca foco solo con cambios grandes: no se pone a regularse por cualquier cosa que pase delante o al mover el zoom."
+                    : focus.mode === "fixed"
+                      ? "No busca foco solo. Enfoca una vez cada vez que termina el zoom (tuyo o del seguimiento), y con «Enfocar»."
+                      : "La cámara busca foco sola todo el tiempo. Si se pone a regularse y pierde el foco, prueba «Automático estable»."}
+                </span>
+                {focus.error && <span className="form-error">{focus.error}</span>}
+              </div>
             )}
 
             {camera.ptz_enabled && (

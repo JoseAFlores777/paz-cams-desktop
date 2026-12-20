@@ -32,7 +32,7 @@ use crate::overview::{self, Calibration, Link, OVERVIEW_SLUG};
 use crate::tracker::{TrackObject, TrackerMessage};
 use crate::visca::{
     pan_tilt, pan_tilt_absolute, pan_tilt_inquiry, pan_tilt_stop, parse_pan_tilt_position,
-    parse_zoom_position, preset_speed, recall_preset, zoom_inquiry, zoom_stop, zoom_tele_speed,
+    focus_snap, parse_zoom_position, preset_speed, recall_preset, zoom_inquiry, zoom_stop, zoom_tele_speed,
     zoom_wide_speed, PtzDirection, PRESET_SPEED_GENTLE, ZOOM_SPEED_GENTLE,
 };
 use crate::visca_client;
@@ -315,6 +315,17 @@ const MAX_NUDGES: u8 = 4;
 /// y margen por si el video llega más tarde de lo calculado: con 0.2 s más
 /// de atraso, si no, tomaba por quieta la imagen todavía corriéndose).
 const CENTER_AVERAGE: Duration = Duration::from_millis(300);
+/// Que quede siempre al centro (José, 2026-12-20: «se siente muy esquineado
+/// el objetivo y no queda en el centro siempre»). Antes, ya centrada, se la
+/// dejaba moverse dentro de todo el cuadro guía sin volver a centrarla: con
+/// el de fábrica, hasta 0.12 del ancho y 0.25 del alto. Ahora, si quieta
+/// (sin caminar) se queda más lejos que esto del centro durante
+/// `RECENTER_AFTER`, la cámara la vuelve a centrar despacio, con los mismos
+/// acercamientos de después de moverse. Lo bastante lejos para que un
+/// ademán o un paso al costado no muevan la cámara cada rato.
+const RECENTER_X: f32 = 0.04;
+const RECENTER_Y: f32 = 0.07;
+const RECENTER_AFTER: Duration = Duration::from_millis(1500);
 const CENTER_MIN_FRAMES: usize = 4;
 const STILL_AFTER: Duration = Duration::from_millis(300);
 const NUDGE_MARGIN: f32 = 1.2;
@@ -581,6 +592,18 @@ pub struct Follow {
     /// con el video más atrasado de lo calculado, lo que la cámara acelera
     /// parece que camina, y con mucho zoom iba y venía.
     walking: [bool; 2],
+    /// Desde cuándo cada eje, ya centrado y quieto, ve el punto de mira
+    /// lejos del centro (ver `RECENTER_X`).
+    drift_since: [Option<Instant>; 2],
+    /// Dónde quedó el punto (promedio quieto) cuando un eje terminó de
+    /// centrar sin lograrlo (se acabaron los acercamientos: una cámara que
+    /// corre la imagen menos de lo medido, o la cabeza que no deja bajar
+    /// más). No se vuelve a centrar desde ahí hasta que la persona se mueva:
+    /// si no, la cámara se arrastraría a cada rato sin llegar nunca.
+    gave_up_at: [Option<f32>; 2],
+    /// El último promedio quieto de cada eje (`rest_error`), para
+    /// `gave_up_at` cuando al rendirse todavía no hay uno nuevo.
+    last_rest: [Option<f32>; 2],
     /// Los últimos cuadros de la persona: (cuándo se tomó, dónde estaba el
     /// punto de mira en x, en y), para estimar hacia dónde camina.
     samples: Vec<(Instant, f32, f32)>,
@@ -888,6 +911,9 @@ impl Follow {
             // cuadro guía.
             centering: [Some(Centering::START); 2],
             walking: [false; 2],
+            drift_since: [None; 2],
+            gave_up_at: [None; 2],
+            last_rest: [None; 2],
             samples: Vec::new(),
             body: Body::default(),
             velocity_before: None,
@@ -1833,6 +1859,32 @@ impl Follow {
             (Some(_), Some(_)) => self.walking[i],
             (_, None) => false,
         };
+        if a.rest_error.is_some() {
+            self.last_rest[i] = a.rest_error;
+        }
+        // Ya centrado y quieto: si se queda lejos del centro sin caminar, a
+        // centrarla otra vez (ver `RECENTER_X`).
+        let far = if i == 0 { RECENTER_X } else { RECENTER_Y };
+        let drifted = moving.is_none()
+            && centering.is_none()
+            && command.is_none()
+            && !settling
+            && a.pace.abs() < PACE_MIN
+            && a.error.abs() <= a.dead
+            // En alto, con la caja cortada arriba o abajo el pecho que se ve
+            // cambia al girar (y manda la cabeza): no hay un centro fijo.
+            && (i == 0 || !self.box_cut())
+            && a.rest_error.is_some_and(|r| {
+                r.abs() > far.max(a.centered) && self.gave_up_at[i].map_or(true, |g| (r - g).abs() > far)
+            });
+        self.drift_since[i] = if drifted { Some(self.drift_since[i].unwrap_or(now)) } else { None };
+        if self.drift_since[i].is_some_and(|t| now.duration_since(t) >= RECENTER_AFTER) {
+            let eje = if i == 0 { "pan" } else { "tilt" };
+            log::debug!("Se quedó lejos del centro ({eje}): a centrarla otra vez");
+            self.drift_since[i] = None;
+            self.centering[i] = Some(Centering::START);
+            return command;
+        }
         if moving.is_none() {
             let nudge = nudge_error(&a, centering, settling);
             let centered = a.rest_error.is_some_and(|r| r.abs() <= a.centered);
@@ -1843,7 +1895,10 @@ impl Follow {
                     Some(Centering { nudges: c.nudges + 1, nudge: Some((now, rest)) })
                 }
                 (Some(_), ..) => Some(Centering { nudges: 0, nudge: None }),
-                (None, Some(c), _) if !settling && (centered || c.nudges >= MAX_NUDGES) => None,
+                (None, Some(c), _) if !settling && (centered || c.nudges >= MAX_NUDGES) => {
+                    self.gave_up_at[i] = if centered { None } else { a.rest_error.or(self.last_rest[i]) };
+                    None
+                }
                 (None, c, _) => c.map(|c| Centering { nudge: None, ..c }),
             };
         }
@@ -1922,6 +1977,12 @@ impl Follow {
             gap: aim_y - top - (gy - HEAD_LINE),
             cut,
         })
+    }
+
+    /// Si la caja de la persona toca el borde de arriba o el de abajo.
+    fn box_cut(&self) -> bool {
+        let b = self.last_box;
+        b.y <= TOP_EDGE || b.y + b.h >= 1.0 - TOP_EDGE
     }
 
     /// Dónde está el punto de mira en el último cuadro: el pecho de una
@@ -2596,6 +2657,26 @@ struct Inner {
     /// slug -> segundos sin verla antes del plano seguro, elegidos en la
     /// interfaz (si no, `LOST_AFTER`).
     lost_after: HashMap<String, u64>,
+    /// Cámaras con el enfoque «Fijo» (manual): cuando la app termina de
+    /// mover el zoom, enfoca una vez (`refocus_after_zoom`).
+    fixed_focus: HashSet<String>,
+}
+
+/// Cuánto esperar después de parar el zoom para enfocar: que la lente
+/// termine de frenar.
+const REFOCUS_AFTER_ZOOM: Duration = Duration::from_millis(400);
+
+/// Con el enfoque fijo, el zoom deja la imagen desenfocada: enfoca una vez
+/// cuando termina, sin volver al automático (que se pondría a buscar).
+fn refocus_after_zoom(inner: &Inner, slug: &str, ip: &str, port: u16) {
+    if !inner.fixed_focus.contains(slug) {
+        return;
+    }
+    let (ip, port) = (ip.to_string(), port);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(REFOCUS_AFTER_ZOOM).await;
+        send(&ip, port, &focus_snap()).await;
+    });
 }
 
 #[derive(Clone)]
@@ -3099,6 +3180,9 @@ impl AutoTracker {
             };
             log::debug!("{slug}: zoom del grupo {order:?}");
             send(&ip, port, &bytes).await;
+            if order == ZoomOrder::Stop {
+                refocus_after_zoom(inner, slug, &ip, port);
+            }
         }
         self.apply(inner, slug, step).await;
         self.update_group_link(inner, slug, now);
@@ -3124,6 +3208,10 @@ impl AutoTracker {
             };
             log::debug!("{slug}: zoom para que quepa {order:?}");
             send(&slot.ip, slot.port, &bytes).await;
+            if order == ZoomOrder::Stop {
+                let (ip, port) = (slot.ip.clone(), slot.port);
+                refocus_after_zoom(inner, slug, &ip, port);
+            }
         }
     }
 
@@ -3177,6 +3265,22 @@ impl AutoTracker {
         }
     }
 
+    /// Si la cámara tiene el enfoque fijo (ver `refocus_after_zoom`).
+    pub async fn set_fixed_focus(&self, slug: &str, fixed: bool) {
+        let mut inner = self.inner.lock().await;
+        if fixed {
+            inner.fixed_focus.insert(slug.to_string());
+        } else {
+            inner.fixed_focus.remove(slug);
+        }
+    }
+
+    /// El operador soltó el zoom: con el enfoque fijo, enfoca una vez.
+    pub async fn manual_zoom_stopped(&self, slug: &str, ip: &str, port: u16) {
+        let inner = self.inner.lock().await;
+        refocus_after_zoom(&inner, slug, ip, port);
+    }
+
     pub async fn set_lost_preset(&self, slug: &str, preset: Option<u8>) {
         if let Some(slot) = self.inner.lock().await.follows.get_mut(slug) {
             slot.follow.set_lost_preset(preset);
@@ -3221,6 +3325,7 @@ impl AutoTracker {
         }
         if slot.follow.is_zooming() || slot.group_zoom.is_moving() {
             send(&slot.ip, slot.port, &zoom_stop()).await;
+            refocus_after_zoom(inner, slug, &slot.ip, slot.port);
         }
         log::info!("Se dejó de seguir en {} ({:?})", slug, reason);
         let _ = self.app.emit("follow-state", FollowState::idle(slug, reason));
@@ -3246,6 +3351,9 @@ impl AutoTracker {
                 Command::ZoomStop => zoom_stop(),
             };
             send(&ip, port, &bytes).await;
+            if matches!(command, Command::ZoomStop) {
+                refocus_after_zoom(inner, slug, &ip, port);
+            }
         }
         match step.change {
             None => {}
@@ -4969,6 +5077,28 @@ mod tests {
             assert_eq!(sim.reversals(), 0, "{what}: {:?}", sim.commands);
             assert!(sim.final_error() < NEAR_CENTER, "{what}: quedó a {}", sim.final_error());
             sim.assert_rate_ok(&what);
+        }
+    }
+
+    #[test]
+    fn si_se_queda_a_un_lado_sin_caminar_la_vuelve_a_centrar() {
+        // José, 2026-12-20: «se siente muy esquineado el objetivo». Centrada,
+        // se corre de a poco hacia un costado y se queda ahí, dentro del
+        // cuadro guía (0.09 del centro, el de fábrica tolera 0.12): antes la
+        // cámara no se movía; ahora la vuelve a centrar despacio, sin ir y
+        // venir.
+        for zoom in ZOOMS {
+            for ratio in [1.0, 1.4] {
+                let k = image_per_unit(zoom);
+                // Se corre despacio (como quien se acomoda), sin que cuente
+                // como caminar: 0.09 en 6 s.
+                let corre = move |t: f32| ((t - 3.0) / 6.0).clamp(0.0, 1.0) * 0.09 / k;
+                let sim = simulate(zoom, ratio, 16, corre);
+                let what = format!("zoom {zoom:#06x} ratio {ratio}");
+                assert_eq!(sim.reversals(), 0, "{what}: {:?}", sim.commands);
+                assert!(sim.final_error() < NEAR_CENTER, "{what}: quedó a {}", sim.final_error());
+                sim.assert_rate_ok(&what);
+            }
         }
     }
 

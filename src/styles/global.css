@@ -655,6 +655,9 @@ kbd {
 .follow-box__note { margin: 0; color: var(--text-2); font-size: var(--fs-sm); line-height: 1.4; }
 .follow-box .btn { color: var(--text); }
 
+.focus-row { display: flex; gap: var(--s2); align-items: center; }
+.focus-row select { flex: 1; min-width: 0; }
+
 /* ========== PERSONAS (nombre, número y dejar de seguir) ========== */
 .people-panel__toggle {
   display: flex;

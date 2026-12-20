@@ -51,6 +51,44 @@ pub fn zoom_stop() -> Vec<u8> {
     vec![0x81, 0x01, 0x04, 0x07, 0x00, 0xff]
 }
 
+/// Enfoque (José, 2026-12-20: «falló el autofocus, empezó a regularse y
+/// perdió el foco completamente»). Bytes de la lista VISCA de PTZOptics
+/// (downloads.ptzoptics.com/docs/visca-api, CAM_Focus y CAM_AFSensitivity).
+/// Enfoque automático.
+pub fn focus_auto() -> Vec<u8> {
+    vec![0x81, 0x01, 0x04, 0x38, 0x02, 0xff]
+}
+
+/// Enfoque manual: la cámara deja de buscar foco y queda donde está.
+pub fn focus_manual() -> Vec<u8> {
+    vec![0x81, 0x01, 0x04, 0x38, 0x03, 0xff]
+}
+
+/// Enfoca una vez y se queda en manual («Snap Focus» de PTZOptics).
+pub fn focus_snap() -> Vec<u8> {
+    vec![0x81, 0x01, 0x04, 0x38, 0x04, 0xff]
+}
+
+/// Sensibilidad del enfoque automático: cuánto cambio hace falta para que
+/// vuelva a buscar foco. `Low` busca menos (no se pone a regularse por
+/// cualquier cosa que pase delante o por el zoom).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfSensitivity {
+    #[allow(dead_code)]
+    High,
+    Normal,
+    Low,
+}
+
+pub fn af_sensitivity(s: AfSensitivity) -> Vec<u8> {
+    let p = match s {
+        AfSensitivity::High => 0x01,
+        AfSensitivity::Normal => 0x02,
+        AfSensitivity::Low => 0x03,
+    };
+    vec![0x81, 0x01, 0x04, 0x58, p, 0xff]
+}
+
 pub fn pan_tilt_home() -> Vec<u8> {
     vec![0x81, 0x01, 0x06, 0x04, 0xff]
 }
@@ -225,6 +263,16 @@ mod tests {
         // Un error ("no ejecutable") o un ACK no son una posición.
         assert_eq!(parse_zoom_position(&[0x90, 0x61, 0x41, 0xff]), None);
         assert_eq!(parse_zoom_position(&[0x90, 0x41, 0xff]), None);
+    }
+
+    #[test]
+    fn enfoque() {
+        assert_eq!(hex(&focus_auto()), "81 01 04 38 02 ff");
+        assert_eq!(hex(&focus_manual()), "81 01 04 38 03 ff");
+        assert_eq!(hex(&focus_snap()), "81 01 04 38 04 ff");
+        assert_eq!(hex(&af_sensitivity(AfSensitivity::High)), "81 01 04 58 01 ff");
+        assert_eq!(hex(&af_sensitivity(AfSensitivity::Normal)), "81 01 04 58 02 ff");
+        assert_eq!(hex(&af_sensitivity(AfSensitivity::Low)), "81 01 04 58 03 ff");
     }
 
     #[test]

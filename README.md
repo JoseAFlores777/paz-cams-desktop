@@ -332,6 +332,10 @@ En la página de una cámara, a la derecha, **Seguir a una persona**:
 
 **Que no se le corte la cabeza:** si la persona camina hacia la cámara (o se acerca) y su caja queda cortada arriba y abajo, o casi del alto del cuadro, la cámara abre el zoom sola hasta que vuelva a caber con aire arriba de la cabeza; mientras, la cámara sube por la cabeza, no por el centro de la caja cortada. Cuando se queda quieta 2 s, vuelve a cerrar despacio hasta el zoom que tenía, nunca más. Si el operador toca el zoom, por 3 s no se mueve solo y su zoom pasa a ser el de referencia. Un plano medio que corta las piernas con la cabeza dentro no se toca.
 
+**Siempre al centro:** cuando la persona se queda quieta (sin caminar) a un lado del cuadro guía, más de un poco del centro, después de un segundo y medio la cámara la vuelve a centrar despacio. Antes solo la centraba después de moverse, y quien se corría de a poco dentro del cuadro guía quedaba de lado. En alto no lo hace si la caja está cortada arriba o abajo (manda la cabeza). Si la cámara no logra centrarla del todo, no lo vuelve a intentar hasta que la persona se mueva.
+
+**Enfoque** (en el panel de seguimiento): **Automático** deja la cámara como viene; **Automático estable** baja la sensibilidad del enfoque automático para que no se ponga a buscar foco por cualquier cosa (alguien que pasa delante, el zoom); **Fijo** pone el enfoque en manual y enfoca una vez al elegirlo, cada vez que termina el zoom (el tuyo o el del seguimiento) y con **Enfocar**. Se guarda por cámara en este equipo y se le vuelve a decir a la cámara al abrir su página.
+
 ### Personas: nombres y dejar de seguir
 
 Con el detector encendido, el panel **Personas** (debajo de «Seguir personas», o la tecla **P** para mostrarlo u ocultarlo) lista a quienes ve el detector, cada una con el **número** que sale en su caja sobre el video. Arriba van las que se siguen (en amarillo) y después las demás, de izquierda a derecha como se ven.

@@ -9,7 +9,7 @@ use crate::discovery::{self, DiscoveredCamera};
 use crate::go2rtc::Go2rtcManager;
 use crate::tracker::TrackerManager;
 use crate::visca::{
-    own_tracking_off, pan_tilt, pan_tilt_inquiry, parse_pan_tilt_position, parse_zoom_position, pan_tilt_home, pan_tilt_stop, preset_speed, recall_preset, set_preset,
+    af_sensitivity, focus_auto, focus_manual, focus_snap, AfSensitivity, own_tracking_off, pan_tilt, pan_tilt_inquiry, parse_pan_tilt_position, parse_zoom_position, pan_tilt_home, pan_tilt_stop, preset_speed, recall_preset, set_preset,
     zoom_inquiry, zoom_stop, zoom_tele, zoom_tele_speed, zoom_wide, zoom_wide_speed, PtzDirection,
     PRESET_SPEED_GENTLE, PRESET_SPEED_NORMAL, ZOOM_SPEED_GENTLE,
 };
@@ -174,7 +174,11 @@ pub async fn ptz_zoom_out(
 }
 
 #[tauri::command]
-pub async fn ptz_zoom_stop(camera_id: String, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn ptz_zoom_stop(
+    camera_id: String,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<(), String> {
     let cam = state
         .db
         .get_camera(&camera_id)
@@ -182,7 +186,51 @@ pub async fn ptz_zoom_stop(camera_id: String, state: State<'_, AppState>) -> Res
         .ok_or_else(|| "Cámara no encontrada".to_string())?;
     visca_client::send(&cam.ip_address, cam.visca_port, &zoom_stop())
         .await
-        .map_err(err)
+        .map_err(err)?;
+    auto.manual_zoom_stopped(&cam.slug, &cam.ip_address, cam.visca_port).await;
+    Ok(())
+}
+
+/// Cómo enfoca la cámara (José, 2026-12-20: el enfoque automático se puso
+/// a buscar y perdió el foco). "auto": como viene la cámara. "stable":
+/// automático con sensibilidad baja (busca foco solo con cambios grandes).
+/// "fixed": manual; enfoca una vez ahora y cada vez que termina el zoom
+/// (el del operador o el de la app).
+#[tauri::command]
+pub async fn set_focus_mode(
+    camera_id: String,
+    mode: String,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<(), String> {
+    let cam = find_camera(&state, &camera_id)?;
+    let fixed = match mode.as_str() {
+        "auto" => {
+            send_checked(&cam, &focus_auto()).await?;
+            send_checked(&cam, &af_sensitivity(AfSensitivity::Normal)).await?;
+            false
+        }
+        "stable" => {
+            send_checked(&cam, &focus_auto()).await?;
+            send_checked(&cam, &af_sensitivity(AfSensitivity::Low)).await?;
+            false
+        }
+        "fixed" => {
+            send_checked(&cam, &focus_manual()).await?;
+            send_checked(&cam, &focus_snap()).await?;
+            true
+        }
+        _ => return Err("Modo de enfoque desconocido.".into()),
+    };
+    auto.set_fixed_focus(&cam.slug, fixed).await;
+    Ok(())
+}
+
+/// Enfoca una vez ahora (y deja el enfoque en manual).
+#[tauri::command]
+pub async fn focus_now(camera_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let cam = find_camera(&state, &camera_id)?;
+    send_checked(&cam, &focus_snap()).await
 }
 
 #[tauri::command]

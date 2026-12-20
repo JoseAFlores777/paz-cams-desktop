@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { FocusMode } from "./settings";
 import type {
   Camera,
   CameraPreset,
@@ -116,6 +117,10 @@ export const api = {
     invoke<void>("set_follow_lost_preset", { cameraId: camera_id, lostPreset: lost_preset }),
   setFollowLostAfter: (camera_id: string, seconds: number) =>
     invoke<void>("set_follow_lost_after", { cameraId: camera_id, seconds }),
+  /** "auto", "stable" (busca foco menos) o "fixed" (manual, enfoca al terminar el zoom). */
+  setFocusMode: (camera_id: string, mode: FocusMode) =>
+    invoke<void>("set_focus_mode", { cameraId: camera_id, mode }),
+  focusNow: (camera_id: string) => invoke<void>("focus_now", { cameraId: camera_id }),
   releaseTarget: (camera_id: string) =>
     invoke<void>("release_target", { cameraId: camera_id }),
   getFollowState: (camera_id: string) =>
