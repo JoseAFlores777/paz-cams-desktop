@@ -3,13 +3,13 @@
 //! `await invoke('list_cameras')`
 
 use crate::autotrack::{AutoTracker, FollowState, Guide};
-use crate::db::{Backup, Camera, CameraPreset, Db, DetectionEvent, ImportSummary, OverviewCamera, OverviewPoint};
+use crate::db::{PresetVersion, Backup, Camera, CameraPreset, Db, DetectionEvent, ImportSummary, OverviewCamera, OverviewPoint};
 use crate::overview::{self, Calibration, CalibrationSummary, OVERVIEW_SLUG};
 use crate::discovery::{self, DiscoveredCamera};
 use crate::go2rtc::Go2rtcManager;
 use crate::tracker::TrackerManager;
 use crate::visca::{
-    af_sensitivity, focus_auto, focus_manual, focus_snap, AfSensitivity, own_tracking_off, pan_tilt, pan_tilt_inquiry, parse_pan_tilt_position, parse_zoom_position, pan_tilt_home, pan_tilt_stop, preset_speed, recall_preset, set_preset,
+    pan_tilt_absolute, zoom_direct, af_sensitivity, focus_auto, focus_manual, focus_snap, AfSensitivity, own_tracking_off, pan_tilt, pan_tilt_inquiry, parse_pan_tilt_position, parse_zoom_position, pan_tilt_home, pan_tilt_stop, preset_speed, recall_preset, set_preset,
     zoom_inquiry, zoom_stop, zoom_tele, zoom_tele_speed, zoom_wide, zoom_wide_speed, PtzDirection,
     PRESET_SPEED_GENTLE, PRESET_SPEED_NORMAL, ZOOM_SPEED_GENTLE,
 };
@@ -275,12 +275,14 @@ pub async fn save_preset(
         .map_err(err)?
         .ok_or_else(|| "Cámara no encontrada".to_string())?;
 
+    let before = state.db.get_preset(&cam.id, args.preset_number).map_err(err)?;
     // 1. Guardar en la cámara física. Si no lo aceptó, no se anota: el botón
     //    llevaría a otro lado.
     send_checked(&cam, &set_preset(args.preset_number)).await?;
+    let aim = aim_of(&cam).await;
 
-    // 2. Persistir metadata local
-    state
+    // 2. Persistir metadata local, y la versión para el historial.
+    let saved = state
         .db
         .create_preset(CameraPreset {
             id: String::new(),
@@ -294,7 +296,106 @@ pub async fn save_preset(
                 .filter(|t| t.starts_with("data:image/") && t.len() <= MAX_THUMBNAIL_BYTES),
             position: None,
         })
-        .map_err(err)
+        .map_err(err)?;
+    if let Err(e) = state.db.add_preset_version(&saved, before.as_ref(), aim) {
+        log::warn!("No se anotó la versión de la posición {}: {e:#}", saved.preset_number);
+    }
+    Ok(saved)
+}
+
+/// Adónde apunta la cámara (pan, tilt, zoom), si contesta.
+async fn aim_of(cam: &Camera) -> Option<(i32, i32, u16)> {
+    let t = Duration::from_millis(900);
+    let pt = visca_client::inquire(&cam.ip_address, cam.visca_port, &pan_tilt_inquiry(), t).await.ok()?;
+    let (pan, tilt) = parse_pan_tilt_position(&pt)?;
+    let z = visca_client::inquire(&cam.ip_address, cam.visca_port, &zoom_inquiry(), t).await.ok()?;
+    let zoom = parse_zoom_position(&z)?;
+    Some((i32::from(pan), i32::from(tilt), zoom))
+}
+
+/// Le cambia el nombre a una posición guardada.
+#[tauri::command]
+pub fn rename_preset(id: String, name: String, state: State<'_, AppState>) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Ponle un nombre.".into());
+    }
+    state.db.rename_preset(&id, name).map_err(err)
+}
+
+/// Las versiones de una posición (la de ahora primero y hasta 5 de antes).
+#[tauri::command]
+pub fn list_preset_versions(
+    camera_id: String,
+    preset_number: u8,
+    state: State<'_, AppState>,
+) -> Result<Vec<PresetVersion>, String> {
+    state.db.preset_versions(&camera_id, preset_number).map_err(err)
+}
+
+/// Cuánto se espera a que la cámara llegue a una versión anterior.
+const RESTORE_ARRIVE_WITHIN: Duration = Duration::from_secs(10);
+/// A cuántas unidades de pan o tilt ya llegó.
+const RESTORE_CLOSE: i32 = 4;
+
+/// Vuelve una posición a una versión anterior: lleva la cámara adonde
+/// apuntaba esa versión (pan, tilt y zoom), la guarda ahí y le pone su
+/// nombre y su foto. La de ahora pasa al historial.
+#[tauri::command]
+pub async fn restore_preset_version(
+    version_id: String,
+    state: State<'_, AppState>,
+    auto: State<'_, AutoTracker>,
+) -> Result<CameraPreset, String> {
+    let v = state
+        .db
+        .get_preset_version(&version_id)
+        .map_err(err)?
+        .ok_or_else(|| "Esa versión ya no está.".to_string())?;
+    let (Some(pan), Some(tilt), Some(zoom)) = (v.pan, v.tilt, v.zoom) else {
+        return Err("Esa versión se guardó sin saber adónde apuntaba la cámara: no se puede volver a ella.".into());
+    };
+    let cam = find_camera(&state, &v.camera_id)?;
+    take_manual_control(&auto, &cam, "Se movió a mano").await;
+    let (pan16, tilt16) = (pan as i16, tilt as i16);
+    send_checked(&cam, &pan_tilt_absolute(12, 10, pan16, tilt16)).await?;
+    send_checked(&cam, &zoom_direct(zoom)).await?;
+    // Que llegue antes de guardar: si no, se guardaría a medio camino.
+    let start = std::time::Instant::now();
+    let mut arrived = false;
+    while start.elapsed() < RESTORE_ARRIVE_WITHIN {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Some((p, t, z)) = aim_of(&cam).await {
+            if (p - pan).abs() <= RESTORE_CLOSE && (t - tilt).abs() <= RESTORE_CLOSE && z.abs_diff(zoom) <= 0x40 {
+                arrived = true;
+                break;
+            }
+        }
+    }
+    if !arrived {
+        return Err("La cámara no llegó a esa posición a tiempo: no se cambió nada. Prueba otra vez.".into());
+    }
+    let before = state.db.get_preset(&cam.id, v.preset_number).map_err(err)?;
+    send_checked(&cam, &set_preset(v.preset_number)).await?;
+    let saved = state
+        .db
+        .create_preset(CameraPreset {
+            id: String::new(),
+            camera_id: cam.id.clone(),
+            preset_number: v.preset_number,
+            name: v.name.clone(),
+            description: before.as_ref().and_then(|b| b.description.clone()),
+            created_at: chrono::Utc::now(),
+            thumbnail: v.thumbnail.clone(),
+            position: None,
+        })
+        .map_err(err)?;
+    state
+        .db
+        .add_preset_version(&saved, before.as_ref(), Some((pan, tilt, zoom)))
+        .map_err(err)?;
+    log::info!("Posición {} vuelta a la versión del {}", v.preset_number, v.saved_at);
+    Ok(saved)
 }
 
 /// Cambia el orden en que se ven las posiciones de una cámara (solo en la

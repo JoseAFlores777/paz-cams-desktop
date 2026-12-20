@@ -42,6 +42,20 @@ export interface CameraPreset {
   created_at: string;
 }
 
+/** Una versión guardada de una posición: la de ahora y hasta 5 de antes. */
+export interface PresetVersion {
+  id: string;
+  camera_id: string;
+  preset_number: number;
+  name: string;
+  thumbnail: string | null;
+  /** Adónde apuntaba; sin esto no se puede volver a ella. */
+  pan: number | null;
+  tilt: number | null;
+  zoom: number | null;
+  saved_at: string;
+}
+
 /** Lo que dejó una copia de seguridad cargada (`import_backup`). */
 export interface ImportResult {
   summary: {

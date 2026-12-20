@@ -15,6 +15,7 @@ import type {
   StartupNotice,
   UpdateInfo,
   UpdateStatus,
+  PresetVersion,
   MaintenanceSummary,
   Webcam,
 } from "../types";
@@ -68,6 +69,13 @@ export const api = {
   recallPreset: (camera_id: string, preset: number, gentle = false) =>
     invoke<void>("recall_preset_cmd", { cameraId: camera_id, preset, gentle }),
   deletePreset: (id: string) => invoke<void>("delete_preset", { id }),
+  renamePreset: (id: string, name: string) => invoke<void>("rename_preset", { id, name }),
+  /** Las versiones de una posición: la de ahora primero y hasta 5 de antes. */
+  listPresetVersions: (camera_id: string, preset_number: number) =>
+    invoke<PresetVersion[]>("list_preset_versions", { cameraId: camera_id, presetNumber: preset_number }),
+  /** Lleva la cámara adonde apuntaba esa versión y la guarda ahí. */
+  restorePresetVersion: (version_id: string) =>
+    invoke<CameraPreset>("restore_preset_version", { versionId: version_id }),
   /** Ordena las posiciones como `ids` (solo en la app). Devuelve la lista. */
   reorderPresets: (camera_id: string, ids: string[]) =>
     invoke<CameraPreset[]>("reorder_presets", { cameraId: camera_id, ids }),

@@ -32,6 +32,25 @@ pub struct Camera {
     pub created_at: DateTime<Utc>,
 }
 
+/// Cuántas versiones se guardan de cada posición: la de ahora y 5 de antes.
+pub const PRESET_VERSIONS: usize = 6;
+
+/// Una versión guardada de una posición (ver `migration_5`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PresetVersion {
+    pub id: String,
+    pub camera_id: String,
+    pub preset_number: u8,
+    pub name: String,
+    pub thumbnail: Option<String>,
+    /// Adónde apuntaba, si la cámara lo dijo: sin esto no se puede volver a
+    /// ella (las guardadas antes de la 0.3.9 no lo tienen).
+    pub pan: Option<i32>,
+    pub tilt: Option<i32>,
+    pub zoom: Option<u16>,
+    pub saved_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraPreset {
     pub id: String,
@@ -154,6 +173,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration { version: 2, name: "foto de cada posición", up: migration_2 },
     Migration { version: 3, name: "cámara fija y su calibración", up: migration_3 },
     Migration { version: 4, name: "orden de las posiciones", up: migration_4 },
+    Migration { version: 5, name: "historial de cada posición", up: migration_5 },
 ];
 
 /// Las tablas de la primera versión. Las bases de antes de las migraciones
@@ -225,6 +245,32 @@ fn migration_2(conn: &Connection) -> Result<()> {
 /// posiciones.
 fn migration_4(conn: &Connection) -> Result<()> {
     conn.execute("ALTER TABLE camera_presets ADD COLUMN position INTEGER", [])?;
+    Ok(())
+}
+
+/// Cada vez que se guarda una posición, una versión: su nombre, su foto y
+/// adónde apuntaba (pan, tilt y zoom que contestó la cámara; sin respuesta,
+/// vacíos). La más nueva es la de ahora; se guardan `PRESET_VERSIONS`
+/// (José, 2026-12-20: «que las posiciones puedan ser editadas su posición y
+/// guardar historial las 5 últimas»). Va por cámara y número, no por el id
+/// de la posición: guardar encima le cambia el id.
+fn migration_5(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE preset_versions (
+            id TEXT PRIMARY KEY,
+            camera_id TEXT NOT NULL,
+            preset_number INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            thumbnail TEXT,
+            pan INTEGER,
+            tilt INTEGER,
+            zoom INTEGER,
+            saved_at TEXT NOT NULL
+        );
+        CREATE INDEX preset_versions_by_preset ON preset_versions (camera_id, preset_number, saved_at);
+        "#,
+    )?;
     Ok(())
 }
 
@@ -518,8 +564,108 @@ impl Db {
 
     pub fn delete_preset(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock();
+        // Su historial se va con ella: el número queda libre para otra.
+        conn.execute(
+            "DELETE FROM preset_versions WHERE (camera_id, preset_number) IN
+             (SELECT camera_id, preset_number FROM camera_presets WHERE id = ?1)",
+            [id],
+        )?;
         conn.execute("DELETE FROM camera_presets WHERE id = ?1", [id])?;
         Ok(())
+    }
+
+    /// Le cambia el nombre a una posición (no toca la cámara).
+    pub fn rename_preset(&self, id: &str, name: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("UPDATE camera_presets SET name = ?1 WHERE id = ?2", params![name, id])?;
+        Ok(())
+    }
+
+    /// Anota una versión nueva de una posición que se acaba de guardar
+    /// (`preset`, ya en la base) con adónde apunta. Si la posición venía de
+    /// antes del historial y no tiene versiones, antes anota la que había
+    /// (`before`), sin adónde apuntaba. Deja las `PRESET_VERSIONS` más nuevas.
+    pub fn add_preset_version(
+        &self,
+        preset: &CameraPreset,
+        before: Option<&CameraPreset>,
+        aim: Option<(i32, i32, u16)>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM preset_versions WHERE camera_id = ?1 AND preset_number = ?2",
+            params![preset.camera_id, preset.preset_number],
+            |r| r.get(0),
+        )?;
+        if count == 0 {
+            if let Some(b) = before {
+                tx.execute(
+                    "INSERT INTO preset_versions (id, camera_id, preset_number, name, thumbnail, saved_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        Uuid::new_v4().to_string(), b.camera_id, b.preset_number,
+                        b.name, b.thumbnail, b.created_at.to_rfc3339(),
+                    ],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO preset_versions (id, camera_id, preset_number, name, thumbnail, pan, tilt, zoom, saved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                Uuid::new_v4().to_string(), preset.camera_id, preset.preset_number,
+                preset.name, preset.thumbnail,
+                aim.map(|a| a.0), aim.map(|a| a.1), aim.map(|a| a.2 as i64),
+                preset.created_at.to_rfc3339(),
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM preset_versions WHERE camera_id = ?1 AND preset_number = ?2 AND id NOT IN
+             (SELECT id FROM preset_versions WHERE camera_id = ?1 AND preset_number = ?2
+              ORDER BY saved_at DESC, rowid DESC LIMIT ?3)",
+            params![preset.camera_id, preset.preset_number, PRESET_VERSIONS as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Las versiones de una posición, la más nueva (la de ahora) primero.
+    pub fn preset_versions(&self, camera_id: &str, preset_number: u8) -> Result<Vec<PresetVersion>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, camera_id, preset_number, name, thumbnail, pan, tilt, zoom, saved_at
+             FROM preset_versions WHERE camera_id = ?1 AND preset_number = ?2
+             ORDER BY saved_at DESC, rowid DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![camera_id, preset_number], row_to_version)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_preset_version(&self, id: &str) -> Result<Option<PresetVersion>> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT id, camera_id, preset_number, name, thumbnail, pan, tilt, zoom, saved_at
+                 FROM preset_versions WHERE id = ?1",
+                [id],
+                row_to_version,
+            )
+            .optional()?)
+    }
+
+    pub fn get_preset(&self, camera_id: &str, preset_number: u8) -> Result<Option<CameraPreset>> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT id, camera_id, preset_number, name, description, created_at, thumbnail, position
+                 FROM camera_presets WHERE camera_id = ?1 AND preset_number = ?2",
+                params![camera_id, preset_number],
+                row_to_preset,
+            )
+            .optional()?)
     }
 
     // ---------- Cámara fija ----------
@@ -872,6 +1018,23 @@ fn row_to_camera(row: &rusqlite::Row) -> rusqlite::Result<Camera> {
     })
 }
 
+fn row_to_version(row: &rusqlite::Row) -> rusqlite::Result<PresetVersion> {
+    let saved_at: String = row.get(8)?;
+    Ok(PresetVersion {
+        id: row.get(0)?,
+        camera_id: row.get(1)?,
+        preset_number: row.get::<_, i64>(2)? as u8,
+        name: row.get(3)?,
+        thumbnail: row.get(4)?,
+        pan: row.get(5)?,
+        tilt: row.get(6)?,
+        zoom: row.get::<_, Option<i64>>(7)?.map(|z| z as u16),
+        saved_at: DateTime::parse_from_rfc3339(&saved_at)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+    })
+}
+
 fn row_to_preset(row: &rusqlite::Row) -> rusqlite::Result<CameraPreset> {
     let created_at: String = row.get(5)?;
     Ok(CameraPreset {
@@ -976,6 +1139,48 @@ mod tests {
         // Abrirla otra vez no migra ni copia nada.
         Db::open(path).unwrap();
         assert_eq!(respaldos(&dir).len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn cada_posicion_guarda_sus_ultimas_versiones() {
+        // José, 2026-12-20: «guardar historial las 5 últimas».
+        let dir = carpeta("versiones");
+        let path = dir.join("paz-cams.db");
+        base_vieja(&path);
+        let db = Db::open(path).unwrap();
+        // La de antes del historial (sin adónde apuntaba) entra la primera vez.
+        let vieja = db.get_preset("c1", 1).unwrap().unwrap();
+        let mut p = vieja.clone();
+        for i in 0..8 {
+            p = db
+                .create_preset(CameraPreset { id: String::new(), name: format!("Púlpito {i}"), ..p.clone() })
+                .unwrap();
+            db.add_preset_version(&p, Some(&vieja), Some((i, -i, 0x1000))).unwrap();
+        }
+        let v = db.preset_versions("c1", 1).unwrap();
+        assert_eq!(v.len(), PRESET_VERSIONS);
+        assert_eq!(v[0].name, "Púlpito 7");
+        assert_eq!((v[0].pan, v[0].tilt, v[0].zoom), (Some(7), Some(-7), Some(0x1000)));
+        assert_eq!(v.last().unwrap().name, "Púlpito 2");
+        assert_eq!(db.get_preset_version(&v[1].id).unwrap().unwrap().name, "Púlpito 6");
+        // Una que solo tenía la de antes: queda sin adónde apuntaba.
+        let mut sola = vieja.clone();
+        sola.preset_number = 2;
+        let sola = db.create_preset(CameraPreset { id: String::new(), ..sola }).unwrap();
+        let antes = sola.clone();
+        let nueva = db.create_preset(CameraPreset { id: String::new(), name: "Coro".into(), ..sola }).unwrap();
+        db.add_preset_version(&nueva, Some(&antes), None).unwrap();
+        let v2 = db.preset_versions("c1", 2).unwrap();
+        assert_eq!(v2.len(), 2);
+        assert_eq!(v2[1].pan, None);
+        // Renombrar no toca el historial; borrar la posición se lo lleva.
+        db.rename_preset(&p.id, "Altar").unwrap();
+        assert_eq!(db.get_preset("c1", 1).unwrap().unwrap().name, "Altar");
+        assert_eq!(db.preset_versions("c1", 1).unwrap().len(), PRESET_VERSIONS);
+        db.delete_preset(&p.id).unwrap();
+        assert!(db.preset_versions("c1", 1).unwrap().is_empty());
+        assert_eq!(db.preset_versions("c1", 2).unwrap().len(), 2);
         std::fs::remove_dir_all(dir).ok();
     }
 

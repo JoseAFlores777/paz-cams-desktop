@@ -147,6 +147,23 @@ pub fn set_preset(preset: u8) -> Vec<u8> {
 }
 
 /// Pregunta en qué posición está el zoom. Responde `90 50 0p 0q 0r 0s FF`.
+/// Lleva el zoom a una posición (CAM_Zoom Direct, `81 01 04 47 0p 0q 0r 0s
+/// FF`, como la respuesta de `zoom_inquiry`). Para volver a una versión
+/// anterior de una posición guardada.
+pub fn zoom_direct(zoom: u16) -> Vec<u8> {
+    vec![
+        0x81,
+        0x01,
+        0x04,
+        0x47,
+        (zoom >> 12) as u8 & 0x0f,
+        (zoom >> 8) as u8 & 0x0f,
+        (zoom >> 4) as u8 & 0x0f,
+        zoom as u8 & 0x0f,
+        0xff,
+    ]
+}
+
 pub fn zoom_inquiry() -> Vec<u8> {
     vec![0x81, 0x09, 0x04, 0x47, 0xff]
 }
@@ -263,6 +280,14 @@ mod tests {
         // Un error ("no ejecutable") o un ACK no son una posición.
         assert_eq!(parse_zoom_position(&[0x90, 0x61, 0x41, 0xff]), None);
         assert_eq!(parse_zoom_position(&[0x90, 0x41, 0xff]), None);
+    }
+
+    #[test]
+    fn zoom_a_una_posicion() {
+        assert_eq!(hex(&zoom_direct(0x1234)), "81 01 04 47 01 02 03 04 ff");
+        // Lo que contesta la cámara, de vuelta a la misma posición.
+        let z = parse_zoom_position(&[0x90, 0x50, 0x02, 0x00, 0x00, 0x0a, 0xff]).unwrap();
+        assert_eq!(hex(&zoom_direct(z)), "81 01 04 47 02 00 00 0a ff");
     }
 
     #[test]

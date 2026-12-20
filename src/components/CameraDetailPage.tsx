@@ -30,6 +30,7 @@ import { PtzJoystick } from "./PtzJoystick";
 import { useCameraHealth } from "../hooks/useCameraHealth";
 import { useFollowState, useTrackerEvents, useTracks } from "../hooks/useTrackerEvents";
 import { OverviewPanel } from "./OverviewPanel";
+import { PresetEditor } from "./PresetEditor";
 import { PeoplePanel, peopleOpenKey, readPeopleOpen } from "./PeoplePanel";
 import { personLabel, usePeopleNames } from "../lib/people";
 import { WebRtcPlayer } from "./WebRtcPlayer";
@@ -332,6 +333,11 @@ function CameraDetail({ id }: { id: string }) {
   // Cambiando el orden de las posiciones: las tarjetas muestran flechas y
   // no llevan la cámara.
   const [ordering, setOrdering] = useState(false);
+  // Editando una posición (nombre, historial) y ajustando adónde apunta:
+  // mientras se ajusta, la página entera sirve para mover la cámara y un
+  // aviso sobre el video ofrece «Guardar aquí».
+  const [editing, setEditing] = useState<CameraPreset | null>(null);
+  const [adjusting, setAdjusting] = useState<CameraPreset | null>(null);
   const [showHelp, setShowHelp] = useState(false);
   const [videoNote, setVideoNote] = useState<string | null>(null);
   const videoEl = useRef<HTMLVideoElement | null>(null);
@@ -726,6 +732,33 @@ function CameraDetail({ id }: { id: string }) {
     }
   };
 
+  const reloadPresets = useCallback(() => {
+    if (camera) api.listPresets(camera.id).then(setPresets).catch(console.error);
+  }, [camera]);
+
+  const startAdjust = (p: CameraPreset) => {
+    setEditing(null);
+    setAdjusting(p);
+    recall(p);
+  };
+
+  const saveAdjusted = async () => {
+    if (!camera || !adjusting) return;
+    try {
+      await api.savePreset(camera.id, adjusting.preset_number, adjusting.name, snapshot(videoEl.current));
+      setAdjusting(null);
+      reloadPresets();
+      setControlNote({ tone: "ok", text: `«${adjusting.name}» quedó apuntando aquí. Lo de antes está en su historial.` });
+    } catch (e) {
+      const msg = String(e);
+      setControlNote({
+        tone: "error",
+        text: msg.startsWith("La cámara") ? `No se guardó. ${msg}` : "No se pudo guardar la posición.",
+        ownTracking: msg.startsWith(CANNOT_OBEY),
+      });
+    }
+  };
+
   /** Corre la posición `index` un lugar (`delta` -1 antes, +1 después). */
   const movePreset = (index: number, delta: number) => {
     const to = index + delta;
@@ -904,6 +937,19 @@ function CameraDetail({ id }: { id: string }) {
                   {videoNote}
                 </div>
               ) : null}
+              {adjusting && (
+                <div className="adjust-bar" role="status">
+                  <span>
+                    Ajustando «{adjusting.name}»: mueve la cámara y el zoom hasta dejarla como quieres.
+                  </span>
+                  <button className="btn btn--small" onClick={() => setAdjusting(null)}>
+                    Cancelar
+                  </button>
+                  <button className="btn btn--primary btn--small" onClick={saveAdjusted}>
+                    Guardar aquí
+                  </button>
+                </div>
+              )}
               {!following && trackerReady && camera.ptz_enabled && boxes.length > 0 && !videoNote && (
                 <div className="video-hint">Toca a una persona para que la cámara la siga</div>
               )}
@@ -1364,8 +1410,8 @@ function CameraDetail({ id }: { id: string }) {
                       );
                     }
                     return (
+                      <div key={p.id} className="preset-item">
                       <button
-                        key={p.id}
                         className={isSafe ? "preset-card preset-card--safe" : "preset-card"}
                         onClick={(e) => recall(p, e.shiftKey)}
                         title={[
@@ -1392,6 +1438,15 @@ function CameraDetail({ id }: { id: string }) {
                         </span>
                         <span className="preset-card__name">{p.name}</span>
                       </button>
+                      <button
+                        className="preset-item__edit"
+                        onClick={() => setEditing(p)}
+                        title={`Editar «${p.name}»: nombre, adónde apunta e historial`}
+                        aria-label={`Editar «${p.name}»`}
+                      >
+                        <Icon name="edit" size={13} />
+                      </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -1405,6 +1460,20 @@ function CameraDetail({ id }: { id: string }) {
           )}
         </div>
       </div>
+
+      {editing && (
+        <PresetEditor
+          preset={presets.find((x) => x.preset_number === editing.preset_number) ?? editing}
+          isSafe={safe?.preset_number === editing.preset_number}
+          onClose={() => setEditing(null)}
+          onChanged={reloadPresets}
+          onAdjust={startAdjust}
+          onDelete={(p) => {
+            setEditing(null);
+            deletePreset(p);
+          }}
+        />
+      )}
 
       {saveDialog && (
         <Modal
