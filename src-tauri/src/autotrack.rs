@@ -204,6 +204,15 @@ const CROSS_MEMORY: Duration = Duration::from_secs(3);
 /// video borroso): no se anota entre los que estaban junto a ella, que ya
 /// nunca se aceptarían como ella.
 const DUPLICATE_IOU: f32 = 0.5;
+/// Tampoco una caja que comparte con la de ella al menos esto del área de la
+/// más chica y tiene la cabeza a la misma altura (ver `SAME_HEAD`): junto al
+/// púlpito el detector a veces la encierra entera y además del pecho para
+/// arriba, con números distintos. Como esas dos cajas coinciden menos que
+/// `DUPLICATE_IOU`, el número nuevo quedaba entre los que nunca son ella, y
+/// al quedar solo ese, la app la buscaba y la esperaba teniéndola enfrente
+/// (José, 2026-12-20, video IMG_2869: «cuando se sale del púlpito se pierde
+/// y no lo encuentra»).
+const SAME_BODY_SHARE: f32 = 0.6;
 /// Dos cajas se tapan si comparten más que esto del área de la más chica:
 /// mientras se cruzan, la ropa de una se mezcla con la de la otra.
 const OVERLAP: f32 = 0.15;
@@ -816,6 +825,21 @@ pub(crate) fn duplicate(a: &TrackObject, b: &TrackObject) -> bool {
     let common = w * h;
     let union = a.w * a.h + b.w * b.h - common;
     union > 0.0 && common / union >= DUPLICATE_IOU
+}
+
+/// Si `a` y `b` son la misma persona encerrada dos veces, una entera y otra
+/// cortada (ver `SAME_BODY_SHARE`): se tapan casi del todo y la cabeza está
+/// a la misma altura.
+pub(crate) fn same_body(a: &TrackObject, b: &TrackObject) -> bool {
+    let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+    let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    let smaller = (a.w * a.h).min(b.w * b.h);
+    let tall = a.h.max(b.h);
+    w > 0.0
+        && h > 0.0
+        && smaller > 0.0
+        && w * h / smaller >= SAME_BODY_SHARE
+        && (a.y - b.y).abs() <= SAME_HEAD * tall
 }
 
 /// Si `o` está cerca de `target`: la caja de `target` ensanchada medio ancho
@@ -1706,7 +1730,7 @@ impl Follow {
     /// cuándo estuvo cada uno cerca.
     fn note_others(&mut self, objects: &[TrackObject], target: &TrackObject, now: Instant) {
         for o in objects.iter().filter(|o| o.id != target.id) {
-            if !duplicate(o, target) {
+            if !duplicate(o, target) && !(o.label == target.label && same_body(o, target)) {
                 self.others.insert(o.id);
             }
             if o.label == target.label && close(target, o) {
@@ -4623,6 +4647,38 @@ mod tests {
         // Alguien de verdad a su lado sí queda anotado.
         f.on_frame(&[vestida(9, 0.52, &roja), vestida(10, 0.7, &ropa(16))], ms(t0, t + 33));
         assert!(f.others.contains(&10));
+    }
+
+    #[test]
+    fn junto_al_pulpito_entera_y_cortada_es_la_misma_persona() {
+        // José, 2026-12-20 (video IMG_2869): al salir del púlpito el detector
+        // la encerró entera con un número nuevo mientras todavía tenía la
+        // caja del pecho para arriba; al quedar solo el nuevo, la app la
+        // buscaba y la esperaba teniéndola enfrente.
+        let t0 = Instant::now();
+        let (mut f, roja, mut t) = roja_sola(t0);
+        let entera = vestida(5, 0.5, &roja);
+        // Del pecho para arriba: la misma cabeza, más ancha (los brazos) y
+        // menos de la mitad de alta.
+        let mut cortada = vestida(9, 0.5, &roja);
+        cortada.x = entera.x - 0.01;
+        cortada.w = entera.w + 0.02;
+        cortada.h = entera.h * 0.42;
+        assert!(!duplicate(&entera, &cortada), "con el IoU de antes ya era repetida: la prueba no prueba nada");
+        for _ in 0..5 {
+            f.on_frame(&[entera.clone(), cortada.clone()], ms(t0, t));
+            t += 33;
+        }
+        assert!(!f.others.contains(&9));
+        let paso = f.on_frame(&[cortada.clone()], ms(t0, t));
+        assert_eq!(paso.change, Some(Change::Reacquired { new_id: 9 }));
+        // Otra persona a su lado, con la cabeza a otra altura, sí queda
+        // anotada aunque las cajas se toquen.
+        let mut nino = vestida(11, 0.53, &ropa(16));
+        nino.y = cortada.y + 0.2;
+        nino.h = 0.35;
+        f.on_frame(&[cortada.clone(), nino], ms(t0, t + 33));
+        assert!(f.others.contains(&11));
     }
 
     #[test]
