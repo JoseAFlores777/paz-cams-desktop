@@ -6,6 +6,7 @@ import {
   type FocusMode,
   LOST_AFTER_CHOICES,
   MOD_KEY,
+  PREFIX,
   focusKey,
   readFocus,
   gentleKey,
@@ -32,7 +33,9 @@ import { useDragOrder } from "../hooks/useDragOrder";
 import { useFollowState, useTrackerEvents, useTracks } from "../hooks/useTrackerEvents";
 import { OverviewPanel } from "./OverviewPanel";
 import { PresetEditor } from "./PresetEditor";
-import { PeoplePanel, peopleOpenKey, readPeopleOpen } from "./PeoplePanel";
+import { PeoplePanel } from "./PeoplePanel";
+import { Splitter } from "./Splitter";
+import { DEFAULT_SIZES, SIZE_LIMITS, usePanelSizes } from "../hooks/usePanelSizes";
 import { personLabel, usePeopleNames } from "../lib/people";
 import { WebRtcPlayer } from "./WebRtcPlayer";
 
@@ -242,7 +245,7 @@ const SHORTCUTS: [string[], string][] = [
   [["G"], "Mostrar u ocultar las guías de encuadre (no salen en la transmisión)"],
   [[MOD_KEY, "1", "…", "9"], "Cambiar de cámara"],
   [["Esc"], "Dejar de seguir"],
-  [["P"], "Mostrar u ocultar la lista de personas"],
+  [["P"], "Ir a la pestaña Personas (otra vez: volver a Seguir)"],
   [[`${MOD_KEY} + clic`], "Agregar o quitar a alguien del encuadre (también con el + de su caja)"],
 ];
 
@@ -302,6 +305,48 @@ type ControlNote = { tone: "error" | "ok"; text: string; ownTracking?: boolean }
 
 /** La página se arma de nuevo al cambiar de cámara: así no queda nada de la
  *  anterior (errores, diálogos, teclas apretadas). */
+type SideTab = "follow" | "people" | "settings";
+type DockTab = "controls" | "presets" | "overview";
+/** La pestaña abierta de cada lado, para todas las cámaras de este equipo. */
+const sideTabKey = `${PREFIX}side-tab`;
+const dockTabKey = `${PREFIX}dock-tab`;
+function readTab<T extends string>(key: string, options: readonly T[], fallback: T): T {
+  const v = localStorage.getItem(key) as T | null;
+  return v && options.includes(v) ? v : fallback;
+}
+
+function TabButton({
+  id,
+  active,
+  onSelect,
+  title,
+  children,
+}: {
+  id: string;
+  active: boolean;
+  onSelect: () => void;
+  title?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      id={id}
+      role="tab"
+      aria-selected={active}
+      className={active ? "tab tab--active" : "tab"}
+      onClick={(e) => {
+        onSelect();
+        // Si no, las flechas y la barra espaciadora quedan en la pestaña.
+        e.currentTarget.blur();
+      }}
+      title={title}
+    >
+      {children}
+    </button>
+  );
+}
+
 export function CameraDetailPage() {
   const { id } = useParams<{ id: string }>();
   return id ? <CameraDetail key={id} id={id} /> : null;
@@ -353,13 +398,42 @@ function CameraDetail({ id }: { id: string }) {
   followingRef.current = following;
   const people = usePeopleNames(camera?.slug ?? "", follow);
   const focus = useFocusMode(id, !!camera?.ptz_enabled);
-  const [peopleOpen, setPeopleOpen] = useState(readPeopleOpen);
+  // Pestañas: a la derecha Seguir, Personas y Ajustes; abajo Controles,
+  // Posiciones y Cámara fija (José, 2026-12-20, aprobó las imágenes).
+  const [sideTab, setSideTabState] = useState<SideTab>(() =>
+    readTab(sideTabKey, ["follow", "people", "settings"] as const, "follow"),
+  );
+  const setSideTab = useCallback((t: SideTab) => {
+    localStorage.setItem(sideTabKey, t);
+    setSideTabState(t);
+  }, []);
   const togglePeople = useCallback(() => {
-    setPeopleOpen((v) => {
-      localStorage.setItem(peopleOpenKey, v ? "0" : "1");
-      return !v;
+    setSideTabState((t) => {
+      const next = t === "people" ? "follow" : "people";
+      localStorage.setItem(sideTabKey, next);
+      return next;
     });
   }, []);
+  const [dockTabRaw, setDockTabRaw] = useState<DockTab>(() =>
+    readTab(dockTabKey, ["controls", "presets", "overview"] as const, "controls"),
+  );
+  const changeDockTab = useCallback((t: DockTab) => {
+    localStorage.setItem(dockTabKey, t);
+    setDockTabRaw(t);
+  }, []);
+  const [overviewOn, setOverviewOn] = useState(false);
+  useEffect(() => {
+    api
+      .getOverview()
+      .then((o) => setOverviewOn(!!o?.enabled))
+      .catch(() => setOverviewOn(false));
+  }, []);
+  const { sizes, change: changeSize, reset: resetSizes, changed: sizesChanged } = usePanelSizes();
+  // La posición en la que quedó la cámara al ir a una, hasta que se mueve.
+  const [atPreset, setAtPreset] = useState<number | null>(null);
+  useEffect(() => {
+    if (following) setAtPreset(null);
+  }, [following]);
   // La persona sobre la que está el mouse en la lista: su caja se marca.
   const [hovered, setHovered] = useState<number | null>(null);
   // Se perdió y se la espera: la cámara no la está siguiendo todavía.
@@ -450,6 +524,7 @@ function CameraDetail({ id }: { id: string }) {
         api.ptzStop(camera.id).catch(reportControl);
         return;
       }
+      setAtPreset(null);
       pendingMove.current = [direction, panSpeed, tiltSpeed];
       const flush = () => {
         moveTimer.current = null;
@@ -577,14 +652,22 @@ function CameraDetail({ id }: { id: string }) {
   /** `slow`: despacio aunque no esté en modo Suave (Shift). */
   const recall = useCallback(
     (p: CameraPreset, slow = false) => {
-      if (camera) api.recallPreset(camera.id, p.preset_number, gentle || slow).catch(reportControl);
+      if (!camera) return;
+      setAtPreset(p.preset_number);
+      api.recallPreset(camera.id, p.preset_number, gentle || slow).catch((e) => {
+        setAtPreset(null);
+        reportControl(e);
+      });
     },
     [camera, gentle, reportControl],
   );
   const goHome = useCallback(() => {
     if (!camera) return;
     if (safe) recall(safe);
-    else api.ptzHome(camera.id).catch(reportControl);
+    else {
+      setAtPreset(null);
+      api.ptzHome(camera.id).catch(reportControl);
+    }
   }, [camera, safe, recall, reportControl]);
 
   // Por qué se dejó de seguir: queda en el panel y se ve unos segundos
@@ -602,11 +685,11 @@ function CameraDetail({ id }: { id: string }) {
   // las flechas apretadas) cada vez que cambia algo.
   const live = useRef({
     presets, cameras, following, gentle, releaseFollow, recall, goHome, reportControl, toggleGentle, navigate,
-    toggleFrameGuides, togglePeople,
+    toggleFrameGuides, togglePeople, setAtPreset,
   });
   live.current = {
     presets, cameras, following, gentle, releaseFollow, recall, goHome, reportControl, toggleGentle, navigate,
-    toggleFrameGuides, togglePeople,
+    toggleFrameGuides, togglePeople, setAtPreset,
   };
   useEffect(() => {
     if (!camera) return;
@@ -616,7 +699,10 @@ function CameraDetail({ id }: { id: string }) {
       const d = arrowDirection(held);
       const r = live.current.reportControl;
       const s = shift || live.current.gentle ? GENTLE : SPEED;
-      if (d) api.ptzMove(camera.id, d, s.arrowPan, s.arrowTilt).catch(r);
+      if (d) {
+        live.current.setAtPreset(null);
+        api.ptzMove(camera.id, d, s.arrowPan, s.arrowTilt).catch(r);
+      }
       else api.ptzStop(camera.id).catch(r);
     };
     const stopAll = () => {
@@ -668,9 +754,11 @@ function CameraDetail({ id }: { id: string }) {
       const n = digitOf(e.code);
       if (e.key === "+" || e.key === "=") {
         zooming = true;
+        live.current.setAtPreset(null);
         api.ptzZoomIn(camera.id, live.current.gentle).catch(r);
       } else if (e.key === "-" || e.key === "_") {
         zooming = true;
+        live.current.setAtPreset(null);
         api.ptzZoomOut(camera.id, live.current.gentle).catch(r);
       } else if (e.key === "h" || e.key === "H" || e.key === "Home") {
         live.current.goHome();
@@ -748,6 +836,7 @@ function CameraDetail({ id }: { id: string }) {
     try {
       await api.savePreset(camera.id, adjusting.preset_number, adjusting.name, snapshot(videoEl.current));
       setAdjusting(null);
+      setAtPreset(adjusting.preset_number);
       reloadPresets();
       setControlNote({ tone: "ok", text: `«${adjusting.name}» quedó apuntando aquí. Lo de antes está en su historial.` });
     } catch (e) {
@@ -802,6 +891,122 @@ function CameraDetail({ id }: { id: string }) {
   const problem = trackerError ? trackerProblem(trackerError) : null;
   // La nueva va al final de la lista: esa es su tecla.
   const nextKey = presets.length + 1;
+  const personCount = objects.filter((o) => o.label === "person").length;
+  // Una pestaña que ya no está (sin cámara fija, o una cámara que no se
+  // mueve) vuelve a Controles.
+  const dockTab: DockTab =
+    (dockTabRaw === "overview" && !(overviewOn && camera.ptz_enabled)) ||
+    (dockTabRaw === "presets" && !camera.ptz_enabled)
+      ? "controls"
+      : dockTabRaw;
+
+  // Las tarjetas de las posiciones: las mismas en «Posiciones rápidas» y en
+  // la pestaña Posiciones. Tocar una lleva la cámara; arrastrarla, la corre.
+  const presetItems = presets.map((p, index) => {
+    const key = index < 9 ? index + 1 : null;
+    const isSafe = safe?.id === p.id;
+    const isHere = atPreset === p.preset_number;
+    return (
+      <div
+        key={p.id}
+        data-drag-index={index}
+        onPointerDown={presetDrag.start(index)}
+        className={[
+          "preset-item",
+          presetDrag.drag?.from === index ? "preset-item--dragging" : "",
+          presetDrag.drag && presetDrag.drag.over === index && presetDrag.drag.from !== index
+            ? presetDrag.drag.from < index
+              ? "preset-item--drop-after"
+              : "preset-item--drop-before"
+            : "",
+        ].join(" ")}
+      >
+        <button
+          className={["preset-card", isSafe ? "preset-card--safe" : "", isHere ? "preset-card--here" : ""].join(" ")}
+          draggable={false}
+          onClick={(e) => {
+            if (presetDrag.consumeClick()) return;
+            recall(p, e.shiftKey);
+          }}
+          title={[
+            `Ir a «${p.name}» (arrástrala para cambiar el orden)`,
+            key ? `(tecla ${key}; con Shift, despacio)` : "(con Shift, despacio)",
+            isSafe ? "· Es el plano seguro" : "",
+            isHere ? "· La cámara está aquí" : "",
+            p.thumbnail ? "" : "· Sin foto: ve a la posición y guárdala encima para tomarla",
+          ]
+            .filter(Boolean)
+            .join(" ")}
+        >
+          <span className="preset-card__shot">
+            {p.thumbnail ? (
+              <img src={p.thumbnail} alt="" draggable={false} />
+            ) : (
+              <span className="preset-card__none">Sin foto</span>
+            )}
+            {key && <kbd className="preset-card__key">{key}</kbd>}
+            {isSafe && (
+              <span className="preset-card__safe" aria-label="(plano seguro)">
+                <Icon name="shield" size={13} />
+              </span>
+            )}
+          </span>
+          <span className="preset-card__name">
+            <span className="preset-card__label">{p.name}</span>
+            {isHere ? (
+              <span className="preset-card__tag preset-card__tag--here">aquí</span>
+            ) : isSafe ? (
+              <span className="preset-card__tag">plano seguro</span>
+            ) : null}
+          </span>
+        </button>
+        <button
+          className="preset-item__edit"
+          onClick={() => setEditing(p)}
+          title={`Editar «${p.name}»: nombre, adónde apunta e historial`}
+          aria-label={`Editar «${p.name}»`}
+        >
+          <Icon name="edit" size={13} />
+        </button>
+      </div>
+    );
+  });
+  const orderingItems = presets.map((p, index) => {
+    const key = index < 9 ? index + 1 : null;
+    return (
+      <div key={p.id} className="preset-card preset-card--ordering">
+        <span className="preset-card__shot">
+          {p.thumbnail ? (
+            <img src={p.thumbnail} alt="" draggable={false} />
+          ) : (
+            <span className="preset-card__none">Sin foto</span>
+          )}
+          {key && <kbd className="preset-card__key">{key}</kbd>}
+        </span>
+        <span className="preset-card__order">
+          <button
+            className="btn btn--small"
+            onClick={() => movePreset(index, -1)}
+            disabled={index === 0}
+            aria-label={`Poner «${p.name}» antes`}
+            title="Antes"
+          >
+            ‹
+          </button>
+          <span className="preset-card__name">{p.name}</span>
+          <button
+            className="btn btn--small"
+            onClick={() => movePreset(index, 1)}
+            disabled={index === presets.length - 1}
+            aria-label={`Poner «${p.name}» después`}
+            title="Después"
+          >
+            ›
+          </button>
+        </span>
+      </div>
+    );
+  });
 
   return (
     <div className="page">
@@ -852,7 +1057,10 @@ function CameraDetail({ id }: { id: string }) {
         </div>
       </div>
 
-      <div className="detail">
+      <div
+        className="detail"
+        style={{ gridTemplateColumns: `minmax(0, 1fr) auto min(${sizes.side}px, calc(100% - 460px))` }}
+      >
         <div className="detail__main">
           <div className="detail__stage">
             <div className="detail__video" id="ptz-stage">
@@ -962,105 +1170,240 @@ function CameraDetail({ id }: { id: string }) {
             </div>
           </div>
 
-          <div className="controls-bar">
-            {camera.ptz_enabled ? (
-              <>
-                <div className="controls-bar__ptz">
-                  <PtzJoystick
-                    onMove={handleMove}
-                    onRelease={handleRelease}
-                    maxPan={speed.pan}
-                    maxTilt={speed.tilt}
-                  />
-                  <div className="zoom-col">
+          <Splitter
+            vertical={false}
+            value={sizes.dock}
+            min={SIZE_LIMITS.dock.min}
+            max={SIZE_LIMITS.dock.max}
+            grow={-1}
+            label="Alto de los controles"
+            onChange={(v) => changeSize("dock", v)}
+            onReset={() => changeSize("dock", DEFAULT_SIZES.dock)}
+          />
+
+          <section className="dock" style={{ height: sizes.dock }} aria-label="Controles de la cámara">
+            <div className="tabs" role="tablist" aria-label="Controles de la cámara">
+              <TabButton id="dock-controls" active={dockTab === "controls"} onSelect={() => changeDockTab("controls")}>
+                Controles
+              </TabButton>
+              {camera.ptz_enabled && (
+                <TabButton id="dock-presets" active={dockTab === "presets"} onSelect={() => changeDockTab("presets")}>
+                  Posiciones <span className="badge badge--muted">{presets.length}</span>
+                </TabButton>
+              )}
+              {camera.ptz_enabled && overviewOn && (
+                <TabButton id="dock-overview" active={dockTab === "overview"} onSelect={() => changeDockTab("overview")}>
+                  Cámara fija
+                </TabButton>
+              )}
+              {dockTab === "presets" && camera.ptz_enabled && (
+                <span className="tabs__tools">
+                  {!ordering && presets.length > 0 && (
+                    <label className="size-slider" title="Tamaño de las fotos">
+                      Tamaño
+                      <input
+                        type="range"
+                        min={SIZE_LIMITS.thumb.min}
+                        max={SIZE_LIMITS.thumb.max}
+                        step={10}
+                        value={sizes.thumb}
+                        onChange={(e) => changeSize("thumb", Number(e.target.value))}
+                        onKeyDown={(e) => e.stopPropagation()}
+                        onPointerUp={(e) => e.currentTarget.blur()}
+                      />
+                    </label>
+                  )}
+                  {presets.length > 1 && (
                     <button
-                      className="btn"
-                      title="Acercar (tecla +)"
-                      onPointerDown={() => api.ptzZoomIn(camera.id, gentle).catch(reportControl)}
-                      onPointerUp={() => api.ptzZoomStop(camera.id).catch(console.error)}
-                      onPointerLeave={() => api.ptzZoomStop(camera.id).catch(console.error)}
+                      className={ordering ? "btn btn--small btn--primary" : "btn btn--small"}
+                      onClick={() => setOrdering((o) => !o)}
+                      title={ordering ? "Terminar de ordenar" : "Cambiar el orden con flechas (también puedes arrastrarlas)"}
                     >
-                      <Icon name="plus" /> Acercar
+                      {ordering ? "Listo" : "Ordenar"}
                     </button>
+                  )}
+                  {!ordering && (
                     <button
-                      className="btn"
-                      title="Alejar (tecla −)"
-                      onPointerDown={() => api.ptzZoomOut(camera.id, gentle).catch(reportControl)}
-                      onPointerUp={() => api.ptzZoomStop(camera.id).catch(console.error)}
-                      onPointerLeave={() => api.ptzZoomStop(camera.id).catch(console.error)}
+                      className="btn btn--small btn--primary"
+                      onClick={openSave}
+                      title="Guarda adónde apunta la cámara ahora, con su zoom y una captura"
                     >
-                      <Icon name="minus" /> Alejar
+                      <Icon name="plus" size={14} /> Guardar posición
                     </button>
-                    <button
-                      className="btn"
-                      title={safe ? `Ir al plano seguro, «${safe.name}» (tecla H)` : "Ir a la posición de inicio (tecla H)"}
-                      onClick={goHome}
-                    >
-                      {safe ? (
-                        <>
-                          <Icon name="shield" /> Plano seguro
-                        </>
-                      ) : (
-                        <>
-                          <Icon name="home" /> Inicio
-                        </>
-                      )}
-                    </button>
+                  )}
+                </span>
+              )}
+            </div>
+
+            <div className="dock__body" role="tabpanel" aria-labelledby="dock-controls" hidden={dockTab !== "controls"}>
+              {camera.ptz_enabled ? (
+                <div className="controls-bar">
+                  <div className="controls-bar__ptz">
+                    <PtzJoystick
+                      onMove={handleMove}
+                      onRelease={handleRelease}
+                      maxPan={speed.pan}
+                      maxTilt={speed.tilt}
+                    />
+                    <div className="zoom-col">
+                      <button
+                        className="btn"
+                        title="Acercar (tecla +)"
+                        onPointerDown={() => {
+                          setAtPreset(null);
+                          api.ptzZoomIn(camera.id, gentle).catch(reportControl);
+                        }}
+                        onPointerUp={() => api.ptzZoomStop(camera.id).catch(console.error)}
+                        onPointerLeave={() => api.ptzZoomStop(camera.id).catch(console.error)}
+                      >
+                        <Icon name="plus" /> Acercar
+                      </button>
+                      <button
+                        className="btn"
+                        title="Alejar (tecla −)"
+                        onPointerDown={() => {
+                          setAtPreset(null);
+                          api.ptzZoomOut(camera.id, gentle).catch(reportControl);
+                        }}
+                        onPointerUp={() => api.ptzZoomStop(camera.id).catch(console.error)}
+                        onPointerLeave={() => api.ptzZoomStop(camera.id).catch(console.error)}
+                      >
+                        <Icon name="minus" /> Alejar
+                      </button>
+                      <button
+                        className="btn"
+                        title={safe ? `Ir al plano seguro, «${safe.name}» (tecla H)` : "Ir a la posición de inicio (tecla H)"}
+                        onClick={goHome}
+                      >
+                        {safe ? (
+                          <>
+                            <Icon name="shield" /> Plano seguro
+                          </>
+                        ) : (
+                          <>
+                            <Icon name="home" /> Inicio
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="controls-bar__sep" />
+                  <div className="controls-bar__info">
+                    {controlNote && (
+                      <div
+                        className={controlNote.tone === "error" ? "form-error control-note" : "hint control-note"}
+                        role="status"
+                      >
+                        <span>{controlNote.text}</span>
+                        {controlNote.ownTracking && (
+                          <button className="btn btn--small" onClick={turnOffOwnTracking}>
+                            Apagar su seguimiento
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {presets.length > 0 ? (
+                      <>
+                        <div className="quick-presets__head">
+                          <span className="section-label">Posiciones rápidas</span>
+                          <button className="btn btn--ghost btn--small" onClick={() => changeDockTab("presets")}>
+                            Ver todas
+                          </button>
+                        </div>
+                        <div className="preset-grid preset-grid--strip">{presetItems}</div>
+                      </>
+                    ) : (
+                      <button className="preset-empty" onClick={openSave}>
+                        <Icon name="snap" size={22} />
+                        Mueve la cámara a un buen plano y guárdalo: queda con su captura para encontrarlo después.
+                      </button>
+                    )}
                   </div>
                 </div>
-                <div className="controls-bar__sep" />
-                <div className="controls-bar__info">
-                  {controlNote ? (
-                    <div
-                      className={controlNote.tone === "error" ? "form-error control-note" : "hint control-note"}
-                      role="status"
-                    >
-                      <span>{controlNote.text}</span>
-                      {controlNote.ownTracking && (
-                        <button className="btn btn--small" onClick={turnOffOwnTracking}>
-                          Apagar su seguimiento
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                    <ul className="key-legend" aria-label="Atajos de teclado">
-                      <li>
-                        <kbd>←</kbd>
-                        <kbd>↑</kbd>
-                        <kbd>→</kbd>
-                        <kbd>↓</kbd> Mover
-                      </li>
-                      <li>
-                        <kbd>+</kbd>
-                        <kbd>−</kbd> Zoom
-                      </li>
-                      <li>
-                        <kbd>1</kbd>…<kbd>9</kbd> Ir a una posición
-                      </li>
-                      <li>
-                        <kbd>H</kbd> {safe ? "Plano seguro" : "Inicio"}
-                      </li>
-                      <li>
-                        <kbd>S</kbd> Modo Suave
-                      </li>
-                      <li>
-                        <kbd>G</kbd> Guías
-                      </li>
-                      <li>
-                        <kbd>Shift</kbd> Despacio
-                      </li>
-                    </ul>
-                  )}
-                </div>
-              </>
-            ) : (
-              <p className="no-ptz">Esta cámara no se puede mover desde la app.</p>
+              ) : (
+                <p className="no-ptz">Esta cámara no se puede mover desde la app.</p>
+              )}
+            </div>
+
+            {camera.ptz_enabled && (
+              <div
+                className="dock__body presets-panel"
+                role="tabpanel"
+                aria-labelledby="dock-presets"
+                hidden={dockTab !== "presets"}
+              >
+                {ordering && (
+                  <p className="field__hint">
+                    Usa las flechas para correr cada posición. La primera queda en la tecla 1, la segunda en la 2…
+                    También puedes arrastrarlas sin entrar aquí.
+                  </p>
+                )}
+                {presets.length > 0 ? (
+                  <div
+                    className="preset-grid preset-grid--big"
+                    style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${sizes.thumb}px, 1fr))` }}
+                  >
+                    {ordering ? orderingItems : presetItems}
+                  </div>
+                ) : (
+                  <button className="preset-empty" onClick={openSave}>
+                    <Icon name="snap" size={22} />
+                    Mueve la cámara a un buen plano y guárdalo: queda con su captura para encontrarlo después.
+                  </button>
+                )}
+              </div>
             )}
-          </div>
+
+            {camera.ptz_enabled && overviewOn && (
+              <div className="dock__body" role="tabpanel" aria-labelledby="dock-overview" hidden={dockTab !== "overview"}>
+                <OverviewPanel
+                  camera={camera}
+                  follow={follow}
+                  trackerOn={trackerOn}
+                  lostPreset={safe?.preset_number ?? null}
+                  guide={guide}
+                  onPointSaved={() => {
+                    // Lo de ahora, no lo de cuando se tocó «Guardar punto».
+                    if (followingRef.current) return;
+                    const o = centeredPerson(objectsRef.current, guide);
+                    if (o) startFollow(o.id);
+                  }}
+                />
+              </div>
+            )}
+          </section>
         </div>
 
-        <div className="detail__side">
-          <aside className="panel" aria-label="Seguimiento">
+        <Splitter
+          vertical
+          value={sizes.side}
+          min={SIZE_LIMITS.side.min}
+          max={SIZE_LIMITS.side.max}
+          grow={-1}
+          label="Ancho del panel de la derecha"
+          onChange={(v) => changeSize("side", v)}
+          onReset={() => changeSize("side", DEFAULT_SIZES.side)}
+        />
+
+        <div className="detail__side side">
+          <div className="tabs" role="tablist" aria-label="Seguimiento y ajustes">
+            <TabButton id="side-follow" active={sideTab === "follow"} onSelect={() => setSideTab("follow")}>
+              Seguir
+            </TabButton>
+            <TabButton
+              id="side-people"
+              active={sideTab === "people"}
+              onSelect={() => setSideTab("people")}
+              title="Quienes ve el detector, con su número o su nombre (tecla P)"
+            >
+              Personas {trackerOn && <span className="badge badge--muted">{personCount}</span>}
+            </TabButton>
+            <TabButton id="side-settings" active={sideTab === "settings"} onSelect={() => setSideTab("settings")}>
+              Ajustes
+            </TabButton>
+          </div>
+
+          <div className="side__body" role="tabpanel" aria-labelledby="side-follow" hidden={sideTab !== "follow"}>
             <div className="panel__head">
               <h3>Seguir personas</h3>
               <button
@@ -1094,7 +1437,7 @@ function CameraDetail({ id }: { id: string }) {
                     quita a alguien. Si tocas el zoom, desde ahí lo manejas tú.
                   </li>
                   <li>
-                    «Personas» (tecla P) lista a quienes ve el detector, con el número que sale en su caja.
+                    La pestaña «Personas» (tecla P) lista a quienes ve el detector, con el número que sale en su caja.
                     Toca el nombre para ponerle uno propio («Pastor», «Coro»), que sale en el video en lugar
                     del número. Desde ahí sigues a alguien, lo agregas al encuadre con + o le quitas el
                     seguimiento con «Dejar de seguir». Al pasar el mouse por la lista se marca su caja. Los
@@ -1211,6 +1554,8 @@ function CameraDetail({ id }: { id: string }) {
             )}
             {followError && <p className="notice notice--error">{followError}</p>}
 
+            {camera.ptz_enabled && <div className="section-label">Si lo pierde</div>}
+
             {camera.ptz_enabled && presets.length > 0 && (
               <label className="field">
                 Plano seguro
@@ -1233,39 +1578,6 @@ function CameraDetail({ id }: { id: string }) {
                   Adónde va con Inicio, con «Toma segura» y si pierde de vista a quien sigue.
                 </span>
               </label>
-            )}
-
-            {camera.ptz_enabled && (
-              <div className="field">
-                <label htmlFor="focus-mode">Enfoque</label>
-                <div className="focus-row">
-                  <select
-                    id="focus-mode"
-                    value={focus.mode}
-                    onChange={(e) => {
-                      focus.change(e.target.value as FocusMode);
-                      e.currentTarget.blur();
-                    }}
-                  >
-                    <option value="auto">Automático (como viene la cámara)</option>
-                    <option value="stable">Automático estable</option>
-                    <option value="fixed">Fijo</option>
-                  </select>
-                  {focus.mode === "fixed" && (
-                    <button className="btn btn--small" onClick={focus.now} title="Enfocar una vez ahora">
-                      Enfocar
-                    </button>
-                  )}
-                </div>
-                <span className="field__hint">
-                  {focus.mode === "stable"
-                    ? "Busca foco solo con cambios grandes: no se pone a regularse por cualquier cosa que pase delante o al mover el zoom."
-                    : focus.mode === "fixed"
-                      ? "No busca foco solo. Enfoca una vez cada vez que termina el zoom (tuyo o del seguimiento), y con «Enfocar»."
-                      : "La cámara busca foco sola todo el tiempo. Si se pone a regularse y pierde el foco, prueba «Automático estable»."}
-                </span>
-                {focus.error && <span className="form-error">{focus.error}</span>}
-              </div>
             )}
 
             {camera.ptz_enabled && (
@@ -1307,181 +1619,104 @@ function CameraDetail({ id }: { id: string }) {
                 )}
               </div>
             )}
-          </aside>
+          </div>
 
-          {trackerOn && (
-            <PeoplePanel
-              people={objects.filter((o) => o.label === "person")}
-              members={following ? members : []}
-              waitingFor={people.waitingFor}
-              names={people.names}
-              canMove={!!camera.ptz_enabled}
-              canGroup={canGroup}
-              open={peopleOpen}
-              onToggle={togglePeople}
-              onRename={people.rename}
-              onFollow={startFollow}
-              onAdd={toggleMember}
-              onRemove={toggleMember}
-              onReleaseAll={releaseFollow}
-              onForgetNames={people.forgetAll}
-              onHover={setHovered}
-            />
-          )}
-
-          {camera.ptz_enabled && (
-            <OverviewPanel
-              camera={camera}
-              follow={follow}
-              trackerOn={trackerOn}
-              lostPreset={safe?.preset_number ?? null}
-              guide={guide}
-              onPointSaved={() => {
-                // Lo de ahora, no lo de cuando se tocó «Guardar punto».
-                if (followingRef.current) return;
-                const o = centeredPerson(objectsRef.current, guide);
-                if (o) startFollow(o.id);
-              }}
-            />
-          )}
-
-          {camera.ptz_enabled && (
-            <section className="panel presets-panel" aria-label="Posiciones guardadas">
-              <div className="panel__head">
-                <h3>Posiciones</h3>
-                <span className="panel__actions">
-                  {presets.length > 1 && (
-                    <button
-                      className={ordering ? "btn btn--small btn--primary" : "btn btn--small"}
-                      onClick={() => setOrdering((o) => !o)}
-                      title={ordering ? "Terminar de ordenar" : "Cambiar el orden de las posiciones (y sus teclas)"}
-                    >
-                      {ordering ? "Listo" : "Ordenar"}
-                    </button>
-                  )}
-                  {!ordering && (
-                    <button
-                      className="btn btn--small"
-                      onClick={openSave}
-                      title="Guarda adónde apunta la cámara ahora, con su zoom y una captura"
-                    >
-                      <Icon name="plus" size={14} /> Guardar posición
-                    </button>
-                  )}
-                </span>
-              </div>
-              {ordering && (
-                <p className="field__hint">
-                  Usa las flechas para correr cada posición. La primera queda en la tecla 1, la segunda en la 2…
-                  También puedes arrastrarlas sin entrar aquí.
+          <div className="side__body" role="tabpanel" aria-labelledby="side-people" hidden={sideTab !== "people"}>
+            {trackerOn ? (
+              <PeoplePanel
+                embedded
+                people={objects.filter((o) => o.label === "person")}
+                members={following ? members : []}
+                waitingFor={people.waitingFor}
+                names={people.names}
+                canMove={!!camera.ptz_enabled}
+                canGroup={canGroup}
+                onRename={people.rename}
+                onFollow={startFollow}
+                onAdd={toggleMember}
+                onRemove={toggleMember}
+                onReleaseAll={releaseFollow}
+                onForgetNames={people.forgetAll}
+                onHover={setHovered}
+              />
+            ) : (
+              <>
+                <p className="panel__lead">
+                  Enciende el detector para ver aquí a cada persona con su número, ponerle nombre, seguirla o
+                  dejar de seguirla.
                 </p>
-              )}
-              {presets.length > 0 ? (
-                <div className="preset-grid">
-                  {presets.map((p, index) => {
-                    const key = index < 9 ? index + 1 : null;
-                    const isSafe = safe?.id === p.id;
-                    if (ordering) {
-                      return (
-                        <div key={p.id} className="preset-card preset-card--ordering">
-                          <span className="preset-card__shot">
-                            {p.thumbnail ? (
-                              <img src={p.thumbnail} alt="" draggable={false} />
-                            ) : (
-                              <span className="preset-card__none">Sin foto</span>
-                            )}
-                            {key && <kbd className="preset-card__key">{key}</kbd>}
-                          </span>
-                          <span className="preset-card__order">
-                            <button
-                              className="btn btn--small"
-                              onClick={() => movePreset(index, -1)}
-                              disabled={index === 0}
-                              aria-label={`Poner «${p.name}» antes`}
-                              title="Antes"
-                            >
-                              ‹
-                            </button>
-                            <span className="preset-card__name">{p.name}</span>
-                            <button
-                              className="btn btn--small"
-                              onClick={() => movePreset(index, 1)}
-                              disabled={index === presets.length - 1}
-                              aria-label={`Poner «${p.name}» después`}
-                              title="Después"
-                            >
-                              ›
-                            </button>
-                          </span>
-                        </div>
-                      );
-                    }
-                    return (
-                      <div
-                        key={p.id}
-                        data-drag-index={index}
-                        onPointerDown={presetDrag.start(index)}
-                        className={[
-                          "preset-item",
-                          presetDrag.drag?.from === index ? "preset-item--dragging" : "",
-                          presetDrag.drag && presetDrag.drag.over === index && presetDrag.drag.from !== index
-                            ? presetDrag.drag.from < index
-                              ? "preset-item--drop-after"
-                              : "preset-item--drop-before"
-                            : "",
-                        ].join(" ")}
-                      >
-                      <button
-                        className={isSafe ? "preset-card preset-card--safe" : "preset-card"}
-                        draggable={false}
-                        onClick={(e) => {
-                          if (presetDrag.consumeClick()) return;
-                          recall(p, e.shiftKey);
-                        }}
-                        title={[
-                          `Ir a «${p.name}» (arrástrala para cambiar el orden)`,
-                          key ? `(tecla ${key}; con Shift, despacio)` : "(con Shift, despacio)",
-                          isSafe ? "· Es el plano seguro" : "",
-                          p.thumbnail ? "" : "· Sin foto: ve a la posición y guárdala encima para tomarla",
-                        ]
-                          .filter(Boolean)
-                          .join(" ")}
-                      >
-                        <span className="preset-card__shot">
-                          {p.thumbnail ? (
-                            <img src={p.thumbnail} alt="" draggable={false} />
-                          ) : (
-                            <span className="preset-card__none">Sin foto</span>
-                          )}
-                          {key && <kbd className="preset-card__key">{key}</kbd>}
-                          {isSafe && (
-                            <span className="preset-card__safe" aria-label="(plano seguro)">
-                              <Icon name="shield" size={13} />
-                            </span>
-                          )}
-                        </span>
-                        <span className="preset-card__name">{p.name}</span>
-                      </button>
-                      <button
-                        className="preset-item__edit"
-                        onClick={() => setEditing(p)}
-                        title={`Editar «${p.name}»: nombre, adónde apunta e historial`}
-                        aria-label={`Editar «${p.name}»`}
-                      >
-                        <Icon name="edit" size={13} />
-                      </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <button className="preset-empty" onClick={openSave}>
-                  <Icon name="snap" size={22} />
-                  Mueve la cámara a un buen plano y guárdalo: queda con su captura para encontrarlo después.
+                <button
+                  className="btn btn--primary btn--block"
+                  onClick={toggleTracker}
+                  disabled={trackerStarting}
+                >
+                  <Icon name="play" /> {trackerStarting ? "Encendiendo…" : "Detectar personas"}
                 </button>
-              )}
-            </section>
-          )}
+              </>
+            )}
+          </div>
+
+          <div className="side__body" role="tabpanel" aria-labelledby="side-settings" hidden={sideTab !== "settings"}>
+            {camera.ptz_enabled && (
+              <div className="field">
+                <label htmlFor="focus-mode">Enfoque</label>
+                <div className="focus-row">
+                  <select
+                    id="focus-mode"
+                    value={focus.mode}
+                    onChange={(e) => {
+                      focus.change(e.target.value as FocusMode);
+                      e.currentTarget.blur();
+                    }}
+                  >
+                    <option value="auto">Automático (como viene la cámara)</option>
+                    <option value="stable">Automático estable</option>
+                    <option value="fixed">Fijo</option>
+                  </select>
+                  {focus.mode === "fixed" && (
+                    <button className="btn btn--small" onClick={focus.now} title="Enfocar una vez ahora">
+                      Enfocar
+                    </button>
+                  )}
+                </div>
+                <span className="field__hint">
+                  {focus.mode === "stable"
+                    ? "Busca foco solo con cambios grandes: no se pone a regularse por cualquier cosa que pase delante o al mover el zoom."
+                    : focus.mode === "fixed"
+                      ? "No busca foco solo. Enfoca una vez cada vez que termina el zoom (tuyo o del seguimiento), y con «Enfocar»."
+                      : "La cámara busca foco sola todo el tiempo. Si se pone a regularse y pierde el foco, prueba «Automático estable»."}
+                </span>
+                {focus.error && <span className="form-error">{focus.error}</span>}
+              </div>
+            )}
+
+            <div className="field">
+              <span>Tamaño de los paneles</span>
+              <span className="field__hint">
+                Arrastra las barritas entre el video, los controles y este panel para darle más lugar a lo que
+                uses. El tamaño de las fotos se cambia en Posiciones. Se guardan en este equipo.
+              </span>
+              <button className="btn btn--small" onClick={resetSizes} disabled={!sizesChanged}>
+                Volver a los tamaños de fábrica
+              </button>
+            </div>
+
+            <div className="field">
+              <span>Atajos de teclado</span>
+              <dl className="shortcuts">
+                {SHORTCUTS.map(([keys, what]) => (
+                  <div key={what} style={{ display: "contents" }}>
+                    <dt>
+                      {keys.map((k, i) => (
+                        <kbd key={`${k}${i}`}>{k}</kbd>
+                      ))}
+                    </dt>
+                    <dd>{what}</dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          </div>
         </div>
       </div>
 

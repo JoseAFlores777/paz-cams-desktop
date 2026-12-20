@@ -349,25 +349,27 @@ kbd {
 }
 
 /* ========== CAMERA PAGE ========== */
+/* Video y controles a la izquierda, pestañas a la derecha; entre ellos, las
+   barritas que se arrastran (el ancho y el alto los pone la página, de lo
+   que guardó el operador: `usePanelSizes`). */
 .detail {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
-  gap: var(--s4);
+  grid-template-columns: minmax(0, 1fr) auto 320px;
+  gap: 0;
   flex: 1;
   min-height: 0;
 }
 .detail__main {
   display: flex;
   flex-direction: column;
-  gap: var(--s3);
+  gap: 0;
   min-height: 0;
   min-width: 0;
 }
-/* El video va en 16:9 a todo el ancho, y se achica si no cabe arriba de
-   los controles: así los controles quedan pegados al video. */
+/* El video ocupa lo que dejan los controles, en 16:9 y lo más grande que
+   quepa. */
 .detail__stage {
-  flex: 0 1 auto;
-  aspect-ratio: 16 / 9;
+  flex: 1 1 0;
   min-height: 160px;
   container-type: size;
   display: flex;
@@ -420,24 +422,22 @@ kbd {
   pointer-events: none;
 }
 
-/* Barra de control debajo del video. */
+/* Controles debajo del video (pestaña Controles). */
 .controls-bar {
-  flex: none;
+  flex: 1;
+  min-height: 0;
   display: flex;
-  align-items: center;
+  align-items: stretch;
   gap: var(--s4);
-  padding: var(--s3);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
 }
-.controls-bar__ptz { display: flex; align-items: center; gap: var(--s3); flex: none; }
+.controls-bar__ptz { display: flex; align-items: center; gap: var(--s3); flex: none; align-self: center; }
 .zoom-col { display: flex; flex-direction: column; gap: var(--s2); }
 .zoom-col .btn { justify-content: flex-start; }
 .controls-bar__sep { align-self: stretch; width: 1px; background: var(--border); flex: none; }
 /* A la derecha de los controles: el aviso de la cámara o, si no hay, los
    atajos de teclado. */
-.controls-bar__info { flex: 1; min-width: 0; align-self: stretch; display: flex; align-items: center; }
+.controls-bar__info { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: var(--s2); }
+.controls-bar__info > .preset-empty { flex: 1; justify-content: center; }
 .key-legend {
   list-style: none;
   margin: 0;
@@ -501,19 +501,131 @@ kbd {
 .panel__lead { color: var(--text-2); font-size: var(--fs-sm); line-height: 1.45; }
 .panel__footer { display: flex; justify-content: space-between; align-items: center; gap: var(--s2); }
 
-/* Columna derecha: seguimiento arriba, posiciones abajo con lo que sobre de
-   alto. Si no cabe, se achican primero las posiciones (con su propia barra
-   de desplazamiento) y solo después el panel de seguimiento. */
-.detail__side { display: flex; flex-direction: column; gap: var(--s3); min-height: 0; min-width: 0; }
-.detail__side > .panel { align-self: stretch; flex: 0 1 auto; }
-.detail__side > .presets-panel { flex-shrink: 10000; min-height: 170px; overflow: hidden; }
-/* Sin alto, después de las posiciones se achica la cámara fija (y se
-   desplaza por dentro); el seguimiento, lo último. */
-.detail__side > .overview-panel { flex-shrink: 100; min-height: 150px; overflow-y: auto; }
-/* La lista de personas se achica antes que el seguimiento y se desplaza por
-   dentro; plegada, solo su título. */
-.detail__side > .people-panel { flex-shrink: 50; min-height: 52px; overflow-y: auto; }
-.detail__side > .panel:first-child { overflow-y: auto; }
+/* ========== PESTAÑAS Y PANELES AJUSTABLES ========== */
+.detail__side,
+.dock {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+/* Que los controles no le quiten todo el alto al video. */
+.dock { flex: none; max-height: calc(100% - 172px); }
+.tabs {
+  flex: none;
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 6px 6px 0;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: transparent;
+  color: var(--text-3);
+  font: inherit;
+  font-size: var(--fs-md);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tab:hover { color: var(--text); }
+.tab:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+.tab--active {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+  font-weight: 600;
+  margin-bottom: -1px;
+  padding-bottom: 8px;
+}
+.tab .badge { font-weight: 500; }
+.tabs__tools {
+  margin-left: auto;
+  align-self: center;
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding-bottom: 6px;
+}
+.size-slider { display: flex; align-items: center; gap: var(--s2); color: var(--text-3); font-size: var(--fs-sm); }
+.size-slider input { width: 110px; accent-color: var(--accent); }
+.dock__body,
+.side__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  padding: var(--s3);
+}
+.dock__body[hidden],
+.side__body[hidden] { display: none; }
+.side__body { padding: var(--s4); }
+.section-label {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+/* Dentro de su pestaña, la cámara fija va sin su marco de panel. */
+.dock__body > .overview-panel { padding: 0; border: 0; background: none; max-height: none; overflow: visible; }
+.people-panel--tab { display: flex; flex-direction: column; gap: var(--s3); }
+.people-panel__tools { display: flex; justify-content: flex-end; }
+
+/* Las barritas que se arrastran. */
+.splitter {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  user-select: none;
+}
+.splitter--v { width: 14px; cursor: col-resize; }
+.splitter--h { height: 14px; cursor: row-resize; }
+.splitter__grip { border-radius: 3px; background: var(--border-strong); transition: background 0.12s; }
+.splitter--v .splitter__grip { width: 4px; height: 48px; }
+.splitter--h .splitter__grip { width: 48px; height: 4px; }
+.splitter:hover .splitter__grip,
+.splitter:active .splitter__grip,
+.splitter:focus-visible .splitter__grip { background: var(--brand); }
+.splitter:focus-visible { outline: none; }
+body:has(.splitter:active) { user-select: none; }
+body:has(.splitter--v:active) { cursor: col-resize; }
+body:has(.splitter--h:active) { cursor: row-resize; }
+
+/* Posiciones rápidas (en Controles): una sola fila que se corre de lado. */
+.quick-presets__head { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); }
+.preset-grid.preset-grid--strip {
+  flex: 1 1 auto;
+  grid-template-columns: none;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(120px, 150px);
+  grid-auto-rows: auto;
+  overflow-x: auto;
+  overflow-y: hidden;
+  align-content: start;
+}
+.preset-grid.preset-grid--big { flex: 1 1 auto; }
+.preset-grid--big .preset-card__name { font-size: var(--fs-md); padding: 7px 10px; }
+.preset-card__name { display: flex; align-items: baseline; gap: 6px; }
+.preset-card__label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.preset-card__tag { flex: none; color: var(--brand); font-size: var(--fs-xs); font-weight: 500; }
+.preset-card__tag--here { color: var(--follow); }
+.preset-card--here { border-color: var(--follow); box-shadow: 0 0 0 1px var(--follow); }
 
 /* ========== POSICIONES GUARDADAS ========== */
 .preset-grid {
@@ -1247,12 +1359,10 @@ kbd {
 @media (max-height: 720px) {
   .page__header { margin-bottom: var(--s3); }
   .joystick { width: 108px; height: 108px; }
-  .controls-bar { padding: var(--s2) var(--s3); }
+  .dock__body { padding: var(--s2) var(--s3); }
   .panel { padding: var(--s3); gap: var(--s2); }
 }
-@media (max-width: 1100px) {
-  .detail { grid-template-columns: minmax(0, 1fr) 260px; gap: var(--s3); }
-}
+
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
@@ -1326,7 +1436,7 @@ kbd {
 .overview-box--followed { border-color: var(--follow); }
 .overview-box--selected { border: 3px solid var(--brand); background: rgba(var(--brand-rgb), 0.35); }
 /* Calibrando, las posiciones se esconden: la calibración necesita el lugar. */
-.detail__side:has(.overview-panel--calibrating) > .presets-panel { display: none; }
+
 .overview-calibrate { display: flex; flex-direction: column; gap: var(--s2); }
 .overview-steps { margin: 0; padding-left: 18px; color: var(--text-2); font-size: var(--fs-sm); line-height: 1.45; }
 .overview-points { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
@@ -1406,3 +1516,9 @@ kbd {
 .preset-item--drop-before::before { left: -6px; }
 .preset-item--drop-after::after { right: -6px; }
 body:has(.preset-item--dragging) { cursor: grabbing; user-select: none; }
+/* En la fila de Posiciones rápidas no cabe «plano seguro» al lado del
+   nombre: ya lo dice el escudo sobre la foto. */
+.preset-grid--strip .preset-card__tag:not(.preset-card__tag--here) { display: none; }
+/* En su pestaña ya dice «Cámara fija»: queda solo el botón de calibrar. */
+.dock__body > .overview-panel > .panel__head { justify-content: flex-end; }
+.dock__body > .overview-panel > .panel__head h3 { display: none; }

@@ -23,8 +23,10 @@ interface Props {
   canMove: boolean;
   /** Se puede agregar o quitar gente del encuadre ahora. */
   canGroup: boolean;
-  open: boolean;
-  onToggle: () => void;
+  /** Dentro de su pestaña: siempre abierta, sin título que la pliegue. */
+  embedded?: boolean;
+  open?: boolean;
+  onToggle?: () => void;
   onRename: (id: number, name: string) => void;
   onFollow: (id: number) => void;
   onAdd: (id: number) => void;
@@ -84,35 +86,43 @@ export function PeoplePanel(p: Props) {
     return seen.has(id) ? "En pantalla" : "No se ve";
   };
 
-  return (
-    <section className="panel people-panel" aria-label="Personas">
-      <div className="panel__head">
-        <button
-          type="button"
-          className="people-panel__toggle"
-          onClick={p.onToggle}
-          aria-expanded={p.open}
-          title={p.open ? "Ocultar la lista (tecla P)" : "Mostrar la lista (tecla P)"}
-        >
-          <Icon name="people" size={16} />
-          <h3>Personas</h3>
-          <span className="badge badge--muted">{rows.length}</span>
-          <span className={`people-panel__chevron${p.open ? " people-panel__chevron--open" : ""}`}>
-            <Icon name="chevron" size={14} />
-          </span>
-        </button>
-        {p.open && p.names.size > 0 && (
-          <button
-            className="btn btn--ghost btn--small btn--danger-hover"
-            onClick={p.onForgetNames}
-            title="Quitarles el nombre a todas: vuelven a verse con su número"
-          >
-            Borrar nombres
-          </button>
-        )}
-      </div>
+  const open = p.embedded || !!p.open;
+  const forget = open && p.names.size > 0 && (
+    <button
+      className="btn btn--ghost btn--small btn--danger-hover"
+      onClick={p.onForgetNames}
+      title="Quitarles el nombre a todas: vuelven a verse con su número"
+    >
+      Borrar nombres
+    </button>
+  );
+  const Wrap = p.embedded ? "div" : "section";
 
-      {p.open && (
+  return (
+    <Wrap className={p.embedded ? "people-panel people-panel--tab" : "panel people-panel"} aria-label="Personas">
+      {p.embedded ? (
+        forget && <div className="people-panel__tools">{forget}</div>
+      ) : (
+        <div className="panel__head">
+          <button
+            type="button"
+            className="people-panel__toggle"
+            onClick={p.onToggle}
+            aria-expanded={p.open}
+            title={p.open ? "Ocultar la lista (tecla P)" : "Mostrar la lista (tecla P)"}
+          >
+            <Icon name="people" size={16} />
+            <h3>Personas</h3>
+            <span className="badge badge--muted">{rows.length}</span>
+            <span className={`people-panel__chevron${p.open ? " people-panel__chevron--open" : ""}`}>
+              <Icon name="chevron" size={14} />
+            </span>
+          </button>
+          {forget}
+        </div>
+      )}
+
+      {open && (
         <>
           {rows.length === 0 ? (
             <p className="panel__lead">Nadie a la vista. Cuando el detector vea a alguien, aparece aquí con su número.</p>
@@ -215,8 +225,13 @@ export function PeoplePanel(p: Props) {
               Dejar de seguir a todas <kbd>Esc</kbd>
             </button>
           )}
+          {p.embedded && rows.length > 0 && (
+            <p className="hint">
+              Toca el nombre para ponerle uno propio. Al pasar el mouse por una fila se marca su caja en el video.
+            </p>
+          )}
         </>
       )}
-    </section>
+    </Wrap>
   );
 }
