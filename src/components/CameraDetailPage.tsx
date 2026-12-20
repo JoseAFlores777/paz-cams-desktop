@@ -27,6 +27,8 @@ import { PtzJoystick } from "./PtzJoystick";
 import { useCameraHealth } from "../hooks/useCameraHealth";
 import { useFollowState, useTrackerEvents, useTracks } from "../hooks/useTrackerEvents";
 import { OverviewPanel } from "./OverviewPanel";
+import { PeoplePanel, peopleOpenKey, readPeopleOpen } from "./PeoplePanel";
+import { personLabel, usePeopleNames } from "../lib/people";
 import { WebRtcPlayer } from "./WebRtcPlayer";
 
 /** Plano seguro de la cámara (ver `safePresetKey`). Se guarda por cámara en
@@ -205,6 +207,7 @@ const SHORTCUTS: [string[], string][] = [
   [["G"], "Mostrar u ocultar las guías de encuadre (no salen en la transmisión)"],
   [[MOD_KEY, "1", "…", "9"], "Cambiar de cámara"],
   [["Esc"], "Dejar de seguir"],
+  [["P"], "Mostrar u ocultar la lista de personas"],
   [[`${MOD_KEY} + clic`], "Agregar o quitar a alguien del encuadre (también con el + de su caja)"],
 ];
 
@@ -305,6 +308,16 @@ function CameraDetail({ id }: { id: string }) {
   objectsRef.current = objects;
   const followingRef = useRef(following);
   followingRef.current = following;
+  const people = usePeopleNames(camera?.slug ?? "", follow);
+  const [peopleOpen, setPeopleOpen] = useState(readPeopleOpen);
+  const togglePeople = useCallback(() => {
+    setPeopleOpen((v) => {
+      localStorage.setItem(peopleOpenKey, v ? "0" : "1");
+      return !v;
+    });
+  }, []);
+  // La persona sobre la que está el mouse en la lista: su caja se marca.
+  const [hovered, setHovered] = useState<number | null>(null);
   // Se perdió y se la espera: la cámara no la está siguiendo todavía.
   const waiting = follow?.state === "waiting";
   // Las cajas grandes (gente cerca) abajo y las pequeñas encima: así se
@@ -456,6 +469,7 @@ function CameraDetail({ id }: { id: string }) {
   const startFollow = async (trackId: number) => {
     if (!camera) return;
     setFollowError(null);
+    people.operatorActs();
     try {
       await api.followTarget(camera.id, trackId, safe?.preset_number ?? null, guide);
     } catch (e) {
@@ -497,6 +511,7 @@ function CameraDetail({ id }: { id: string }) {
     if (!camera) return;
     setFollowError(null);
     const next = members.includes(trackId) ? members.filter((m) => m !== trackId) : [...members, trackId];
+    people.operatorActs();
     try {
       await api.followGroup(camera.id, next, safe?.preset_number ?? null, guide);
     } catch (e) {
@@ -504,9 +519,12 @@ function CameraDetail({ id }: { id: string }) {
     }
   };
 
+  const { operatorActs } = people;
   const releaseFollow = useCallback(() => {
-    if (camera) api.releaseTarget(camera.id).catch(console.error);
-  }, [camera]);
+    if (!camera) return;
+    operatorActs();
+    api.releaseTarget(camera.id).catch(console.error);
+  }, [camera, operatorActs]);
 
   /** `slow`: despacio aunque no esté en modo Suave (Shift). */
   const recall = useCallback(
@@ -536,11 +554,11 @@ function CameraDetail({ id }: { id: string }) {
   // las flechas apretadas) cada vez que cambia algo.
   const live = useRef({
     presets, cameras, following, gentle, releaseFollow, recall, goHome, reportControl, toggleGentle, navigate,
-    toggleFrameGuides,
+    toggleFrameGuides, togglePeople,
   });
   live.current = {
     presets, cameras, following, gentle, releaseFollow, recall, goHome, reportControl, toggleGentle, navigate,
-    toggleFrameGuides,
+    toggleFrameGuides, togglePeople,
   };
   useEffect(() => {
     if (!camera) return;
@@ -583,6 +601,10 @@ function CameraDetail({ id }: { id: string }) {
       // Las guías valen también para una cámara que no se mueve.
       if (e.key === "g" || e.key === "G") {
         if (!e.repeat) live.current.toggleFrameGuides();
+        return;
+      }
+      if (e.key === "p" || e.key === "P") {
+        if (!e.repeat) live.current.togglePeople();
         return;
       }
       if (!camera.ptz_enabled) return;
@@ -759,7 +781,9 @@ function CameraDetail({ id }: { id: string }) {
               {boxes.map((o) => {
                 const isTarget = following && members.includes(o.id);
                 const kind = o.label === "person" ? null : labelOf(o.label);
-                const tag = isTarget ? (isGroup ? "En grupo" : "Siguiendo") : kind;
+                // Su nombre o su número, como en la lista de personas.
+                const who = o.label === "person" ? personLabel(people.names, o.id) : kind;
+                const tag = isTarget ? `${who} · ${isGroup ? "En grupo" : "Siguiendo"}` : who;
                 const chip = canGroup && o.label === "person" && (!isTarget || isGroup);
                 return (
                   <Fragment key={o.id}>
@@ -768,7 +792,8 @@ function CameraDetail({ id }: { id: string }) {
                     className={[
                       "track-box",
                       isTarget ? "track-box--followed" : "",
-                      following && !waiting && !isTarget ? "track-box--dim" : "",
+                      following && !waiting && !isTarget && hovered !== o.id ? "track-box--dim" : "",
+                      hovered === o.id ? "track-box--hover" : "",
                       o.y < 0.06 ? "track-box--tag-inside" : "",
                     ].join(" ")}
                     style={{
@@ -781,8 +806,8 @@ function CameraDetail({ id }: { id: string }) {
                     onClick={(e) =>
                       canGroup && (e.ctrlKey || e.metaKey || e.shiftKey) ? toggleMember(o.id) : startFollow(o.id)
                     }
-                    title={isTarget ? tag ?? "Siguiendo" : `Seguir: ${kind ?? "persona"}`}
-                    aria-label={isTarget ? tag ?? "Siguiendo" : `Seguir: ${kind ?? "persona"}`}
+                    title={isTarget ? tag ?? "Siguiendo" : `Seguir: ${who ?? "persona"}`}
+                    aria-label={isTarget ? tag ?? "Siguiendo" : `Seguir: ${who ?? "persona"}`}
                   >
                     {tag && <span className="track-box__tag">{tag}</span>}
                   </button>
@@ -975,6 +1000,14 @@ function CameraDetail({ id }: { id: string }) {
                     (o {MOD_KEY} + clic). La cámara las mantiene en cuadro y ajusta el zoom para que quepan; el −
                     quita a alguien. Si tocas el zoom, desde ahí lo manejas tú.
                   </li>
+                  <li>
+                    «Personas» (tecla P) lista a quienes ve el detector, con el número que sale en su caja.
+                    Toca el nombre para ponerle uno propio («Pastor», «Coro»), que sale en el video en lugar
+                    del número. Desde ahí sigues a alguien, lo agregas al encuadre con + o le quitas el
+                    seguimiento con «Dejar de seguir». Al pasar el mouse por la lista se marca su caja. Los
+                    nombres duran mientras el detector esté encendido: al apagarlo se borran, porque los
+                    números vuelven a empezar.
+                  </li>
                   <li>Mover la cámara a mano (joystick, Inicio o una posición) deja de seguir; el zoom no.</li>
                   <li>
                     El plano seguro es la posición a la que va la cámara con Inicio, con «Toma segura» y si
@@ -1041,8 +1074,8 @@ function CameraDetail({ id }: { id: string }) {
                 {canGroup && (
                   <p className="follow-box__note">
                     {isGroup
-                      ? "La cámara las mantiene juntas en cuadro y ajusta el zoom. Con + y − en sus cajas agregas o quitas personas."
-                      : "Para encuadrar a varias personas juntas, toca el + en la caja de las demás."}
+                      ? "La cámara las mantiene juntas en cuadro y ajusta el zoom. Con + y − en sus cajas, o en «Personas», agregas o quitas personas."
+                      : "Para encuadrar a varias personas juntas, toca el + en la caja de las demás o en «Personas»."}
                   </p>
                 )}
                 {waiting && (
@@ -1145,6 +1178,26 @@ function CameraDetail({ id }: { id: string }) {
               </div>
             )}
           </aside>
+
+          {trackerOn && (
+            <PeoplePanel
+              people={objects.filter((o) => o.label === "person")}
+              members={following ? members : []}
+              waitingFor={people.waitingFor}
+              names={people.names}
+              canMove={!!camera.ptz_enabled}
+              canGroup={canGroup}
+              open={peopleOpen}
+              onToggle={togglePeople}
+              onRename={people.rename}
+              onFollow={startFollow}
+              onAdd={toggleMember}
+              onRemove={toggleMember}
+              onReleaseAll={releaseFollow}
+              onForgetNames={people.forgetAll}
+              onHover={setHovered}
+            />
+          )}
 
           {camera.ptz_enabled && (
             <OverviewPanel

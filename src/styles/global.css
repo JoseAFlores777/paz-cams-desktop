@@ -510,6 +510,9 @@ kbd {
 /* Sin alto, después de las posiciones se achica la cámara fija (y se
    desplaza por dentro); el seguimiento, lo último. */
 .detail__side > .overview-panel { flex-shrink: 100; min-height: 150px; overflow-y: auto; }
+/* La lista de personas se achica antes que el seguimiento y se desplaza por
+   dentro; plegada, solo su título. */
+.detail__side > .people-panel { flex-shrink: 50; min-height: 52px; overflow-y: auto; }
 .detail__side > .panel:first-child { overflow-y: auto; }
 
 /* ========== POSICIONES GUARDADAS ========== */
@@ -651,6 +654,73 @@ kbd {
 .follow-box--waiting { border-color: rgba(var(--brand-rgb), 0.45); background: rgba(var(--brand-rgb), 0.06); color: var(--brand); }
 .follow-box__note { margin: 0; color: var(--text-2); font-size: var(--fs-sm); line-height: 1.4; }
 .follow-box .btn { color: var(--text); }
+
+/* ========== PERSONAS (nombre, número y dejar de seguir) ========== */
+.people-panel__toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+.people-panel__toggle:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: var(--radius-sm); }
+.people-panel__chevron { display: inline-flex; color: var(--text-3); transform: rotate(-90deg); transition: transform 0.15s; }
+.people-panel__chevron--open { transform: none; }
+.people-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s1); }
+.person-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: 6px var(--s2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+.person-row:hover { border-color: var(--border-hover); }
+.person-row--followed { border-color: rgba(250, 204, 21, 0.45); background: rgba(250, 204, 21, 0.06); }
+.person-row--gone { opacity: 0.6; }
+.person-row__num {
+  flex: none;
+  min-width: 28px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  background: rgb(var(--box));
+  color: #0e1a33;
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.person-row--followed .person-row__num { background: var(--follow); color: #1a1400; }
+.person-row__who { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.person-row__name {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1);
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  text-align: left;
+  cursor: text;
+}
+.person-row__name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.person-row__name .icon { flex: none; color: var(--text-3); opacity: 0; }
+.person-row:hover .person-row__name .icon,
+.person-row__name:focus-visible .icon { opacity: 1; }
+.person-row__input { width: 100%; min-height: 26px; padding: 2px 6px; font-size: var(--fs-sm); }
+.person-row__state { font-size: var(--fs-xs); color: var(--text-3); }
+.person-row__actions { flex: none; display: flex; align-items: center; gap: var(--s1); }
 
 .notice {
   padding: var(--s2) var(--s3);
@@ -956,6 +1026,8 @@ kbd {
   background: rgba(250, 204, 21, 0.18);
 }
 .track-box--followed .track-box__tag { background: var(--follow); color: #1a1400; }
+/* La persona sobre la que está el mouse en la lista de personas. */
+.track-box--hover { border-color: #fff; background: rgba(255, 255, 255, 0.14); opacity: 1; }
 /* «+» / «−» en la esquina de una caja: agregar o quitar a alguien del
    encuadre del grupo. Fuera de la caja (es otro botón). */
 .track-chip {
