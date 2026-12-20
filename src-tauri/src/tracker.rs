@@ -663,6 +663,26 @@ fn redact_rtsp_credentials(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(not(windows))]
+    #[test]
+    fn cierra_los_procesos_sueltos_de_una_carpeta() {
+        let dir = std::env::temp_dir().join(format!("sueltos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("dormilon");
+        std::fs::copy("/bin/sleep", &exe).unwrap();
+        let mut hijo = std::process::Command::new(&exe).arg("30").spawn().unwrap();
+        // Uno de otra carpeta no se toca.
+        let mut otro = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let prefix = format!("{}/", dir.to_string_lossy());
+        assert_eq!(kill_started_from(&prefix), 1);
+        assert!(hijo.wait().is_ok());
+        assert!(otro.try_wait().unwrap().is_none());
+        let _ = otro.kill();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn camara(user: Option<&str>, password: Option<&str>) -> Camera {
