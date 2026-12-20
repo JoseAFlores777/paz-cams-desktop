@@ -2651,6 +2651,12 @@ struct Inner {
     /// slug -> (cuándo, objetos del último cuadro), para poder empezar a
     /// seguir el número que el operador tocó.
     latest: HashMap<String, (Instant, Vec<TrackObject>)>,
+    /// slug -> número -> (cuándo se vio por última vez, su caja). Para que
+    /// un toque sobre alguien que el detector no vio justo en el último
+    /// cuadro (lo tapa el púlpito, poca confianza un instante) igual lo
+    /// tome: la caja en pantalla puede ser de hace unos cuadros (José,
+    /// 2026-12-20: «no me sigue hasta que aprieto dos, tres y cuatro veces»).
+    seen: HashMap<String, HashMap<u32, (Instant, TrackObject)>>,
     overview: OverviewState,
     /// slug -> la PTZ va hacia quien se tocó en la vista general.
     aims: HashMap<String, Aim>,
@@ -2660,6 +2666,37 @@ struct Inner {
     /// Cámaras con el enfoque «Fijo» (manual): cuando la app termina de
     /// mover el zoom, enfoca una vez (`refocus_after_zoom`).
     fixed_focus: HashSet<String>,
+}
+
+/// Cuánto se recuerda la caja de alguien que dejó de verse, para que un
+/// toque sobre ella todavía la tome (ver `Inner::seen`).
+const CLICK_MEMORY: Duration = Duration::from_millis(1500);
+
+/// Los objetos del último cuadro y, si `id` no está pero se vio hace menos
+/// de `CLICK_MEMORY`, su última caja (salvo que alguien del cuadro la tape
+/// casi entera: es ella con otro número, y el seguimiento lo notará).
+fn with_recent(
+    objects: &[TrackObject],
+    seen: Option<&HashMap<u32, (Instant, TrackObject)>>,
+    id: u32,
+    now: Instant,
+) -> Vec<TrackObject> {
+    let mut out = objects.to_vec();
+    if out.iter().any(|o| o.id == id) {
+        return out;
+    }
+    if let Some((_, o)) = seen.and_then(|s| s.get(&id)).filter(|(at, _)| now.duration_since(*at) < CLICK_MEMORY) {
+        if let Some(same) = out.iter().find(|x| duplicate(x, o)).map(|x| x.id) {
+            log::info!("Se tocó a #{id}, que ahora se ve como #{same}");
+            let mut o = o.clone();
+            o.id = id;
+            out.retain(|x| x.id != same);
+            out.push(o);
+        } else {
+            out.push(o.clone());
+        }
+    }
+    out
 }
 
 /// Cuánto esperar después de parar el zoom para enfocar: que la lente
@@ -2705,6 +2742,11 @@ impl AutoTracker {
                 let now = Instant::now();
                 let mut inner = self.inner.lock().await;
                 inner.latest.insert(camera_slug.clone(), (now, objects.clone()));
+                let seen = inner.seen.entry(camera_slug.clone()).or_default();
+                seen.retain(|_, (at, _)| now.duration_since(*at) < CLICK_MEMORY);
+                for o in objects.iter() {
+                    seen.insert(o.id, (now, o.clone()));
+                }
                 if inner.aims.contains_key(camera_slug) {
                     self.finish_aim(&mut inner, camera_slug, objects, now).await;
                     return;
@@ -3057,7 +3099,8 @@ impl AutoTracker {
             Some((at, objects)) if now.duration_since(*at) < Duration::from_secs(2) => objects,
             _ => return Err("El detector no está mandando imagen de esta cámara.".into()),
         };
-        let mut follow = Follow::start(objects, track_id, lost_preset, now)
+        let objects = with_recent(objects, inner.seen.get(&camera.slug), track_id, now);
+        let mut follow = Follow::start(&objects, track_id, lost_preset, now)
             .ok_or_else(|| "Esa persona ya no está en pantalla.".to_string())?;
         follow.set_guide(guide);
         if let Some(&s) = inner.lost_after.get(&camera.slug) {
@@ -5078,6 +5121,28 @@ mod tests {
             assert!(sim.final_error() < NEAR_CENTER, "{what}: quedó a {}", sim.final_error());
             sim.assert_rate_ok(&what);
         }
+    }
+
+    #[test]
+    fn un_toque_toma_a_quien_el_detector_no_vio_en_el_ultimo_cuadro() {
+        // José, 2026-12-20: «no me sigue hasta que aprieto dos, tres y
+        // cuatro veces». La caja en pantalla puede ser de unos cuadros atrás.
+        let now = Instant::now();
+        let pastor = obj(4, 0.4, 0.2, 0.1, 0.5);
+        let otro = obj(9, 0.7, 0.2, 0.1, 0.5);
+        let mut seen = HashMap::new();
+        seen.insert(4, (now - Duration::from_millis(300), pastor.clone()));
+        // No está en el último cuadro: se usa su última caja.
+        let objs = with_recent(std::slice::from_ref(&otro), Some(&seen), 4, now);
+        assert!(Follow::start(&objs, 4, None, now).is_some());
+        // Con otro número en el mismo lugar: es ella; no queda como otra.
+        let renumerado = obj(12, 0.41, 0.2, 0.1, 0.5);
+        let objs = with_recent(&[renumerado, otro.clone()], Some(&seen), 4, now);
+        assert!(objs.iter().any(|o| o.id == 4) && !objs.iter().any(|o| o.id == 12));
+        // Hace demasiado: no.
+        seen.insert(4, (now - CLICK_MEMORY, pastor));
+        let objs = with_recent(std::slice::from_ref(&otro), Some(&seen), 4, now);
+        assert!(Follow::start(&objs, 4, None, now).is_none());
     }
 
     #[test]
