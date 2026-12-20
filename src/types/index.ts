@@ -193,10 +193,16 @@ export interface UpdateInfo {
   published_at: string | null;
 }
 
-/** Progreso de la descarga (evento "update-progress"). */
-export interface UpdateProgress {
+/** En qué va la actualización (evento "update-status" y `update_status`). */
+export interface UpdateStatus {
+  /** "ready": ya bajada, espera a que se toque reiniciar. */
+  phase: "idle" | "checking" | "downloading" | "ready" | "installing" | "error";
+  info: UpdateInfo | null;
   downloaded: number;
   total: number | null;
+  /** La versión ya bajada. */
+  ready: string | null;
+  error: string | null;
 }
 
 /** Una copia de la base guardada en `respaldos/`. */

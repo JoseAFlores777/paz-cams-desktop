@@ -165,6 +165,7 @@ pub fn run() {
                 commands::apply_overview(&db_o, &tracker_o, &auto_o).await;
             });
             app.manage(auto);
+            app.manage(update::Updater::default());
 
             Ok(())
         })
@@ -223,7 +224,9 @@ pub fn run() {
             commands::list_events,
             commands::discover_cameras,
             commands::check_update,
-            commands::install_update,
+            commands::update_status,
+            commands::download_update,
+            commands::apply_update,
             commands::startup_notice,
             commands::list_restore_points,
             commands::restore_point,

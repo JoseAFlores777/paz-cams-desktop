@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
 import { useLocation } from "react-router-dom";
 import { api } from "../lib/api";
-import { collectSettings } from "../lib/settings";
-import type { RestorePoint, UpdateInfo, UpdateProgress } from "../types";
+import { percentOf, useUpdateStatus } from "../lib/updates";
+import type { RestorePoint } from "../types";
+import { RestartToUpdate } from "./RestartToUpdate";
 import { Icon } from "./Icon";
 import { Modal } from "./Modal";
 
@@ -16,58 +16,43 @@ const KIND: Record<RestorePoint["kind"], string> = {
 
 const mb = (bytes: number) => `${(bytes / 1_048_576).toFixed(0)} MB`;
 
-/** «Actualizaciones», en Cámaras: buscar la versión nueva, instalarla y, si
- *  algo sale mal, volver a un punto de restauración. */
+/** «Actualizaciones», en Cámaras: buscar la versión nueva, bajarla en
+ *  segundo plano, reiniciar con ella cuando se quiera y, si algo sale mal,
+ *  volver a un punto de restauración. En qué va la actualización lo lleva
+ *  Rust (`useUpdateStatus`): al salir de esta pantalla y volver, la barra
+ *  sigue donde iba. */
 export function UpdateSection() {
-  const [info, setInfo] = useState<UpdateInfo | null>(null);
-  const [checking, setChecking] = useState(false);
+  const status = useUpdateStatus();
   const [error, setError] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState(false);
-  const [installing, setInstalling] = useState(false);
-  const [progress, setProgress] = useState<UpdateProgress | null>(null);
   const [points, setPoints] = useState<RestorePoint[]>([]);
   const [restoring, setRestoring] = useState<RestorePoint | null>(null);
   const { hash } = useLocation();
+  const info = status?.info ?? null;
+  const phase = status?.phase ?? "idle";
+  const busy = phase === "downloading" || phase === "ready" || phase === "installing";
 
-  // Desde el aviso «Versión X» de la barra lateral: a la vista.
+  // Desde el aviso de la barra lateral: a la vista.
   useEffect(() => {
     if (hash === "#actualizaciones") document.getElementById("actualizaciones")?.scrollIntoView();
   }, [hash, info]);
 
   const check = async () => {
-    setChecking(true);
     setError(null);
     try {
-      setInfo(await api.checkUpdate());
+      await api.checkUpdate();
     } catch (e) {
       setError(String(e));
-    } finally {
-      setChecking(false);
     }
   };
 
   useEffect(() => {
-    check();
     api.listRestorePoints().then(setPoints).catch(() => setPoints([]));
-    const off = listen<UpdateProgress>("update-progress", (e) => setProgress(e.payload));
-    return () => {
-      off.then((f) => f());
-    };
   }, []);
-
-  const install = async () => {
-    setConfirm(false);
-    setInstalling(true);
-    setProgress(null);
-    setError(null);
-    try {
-      // En Windows no vuelve: la app se cierra para instalar.
-      await api.installUpdate(collectSettings());
-    } catch (e) {
-      setError(`No se pudo actualizar. Nada cambió. ${String(e)}`);
-      setInstalling(false);
-    }
-  };
+  // Lo que ya se sabe se muestra enseguida; si nunca se buscó, se busca.
+  const known = info !== null;
+  useEffect(() => {
+    if (!known) check();
+  }, [known]);
 
   const restore = async (p: RestorePoint) => {
     setRestoring(null);
@@ -78,7 +63,8 @@ export function UpdateSection() {
     }
   };
 
-  const pct = progress?.total ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100)) : null;
+  const pct = percentOf(status);
+  const shown = error ?? (phase === "error" ? status?.error : null);
 
   return (
     <section className="settings-section" id="actualizaciones">
@@ -94,30 +80,44 @@ export function UpdateSection() {
           {info.why_not && <p className="hint">{info.why_not}</p>}
         </div>
       )}
-      {installing && (
+      {phase === "downloading" && status && (
         <div className="update__progress" role="status">
           <progress max={100} value={pct ?? undefined} />
           <span className="hint">
-            {progress
-              ? `Bajando… ${mb(progress.downloaded)}${progress.total ? ` de ${mb(progress.total)}` : ""}`
-              : "Guardando un punto de restauración…"}
-            {pct === 100 && " Instalando: la app se va a cerrar y volver a abrir."}
+            Bajando en segundo plano… {mb(status.downloaded)}
+            {status.total ? ` de ${mb(status.total)}` : ""}. Puedes seguir usando la app: cuando termine, te
+            avisa para reiniciar.
           </span>
         </div>
       )}
-      {error && (
+      {phase === "ready" && status?.ready && (
+        <p className="hint" role="status">
+          La versión {status.ready} ya está bajada. Reinicia cuando no estés al aire: tarda menos de un minuto.
+        </p>
+      )}
+      {phase === "installing" && (
+        <p className="hint" role="status">
+          Instalando: la app se va a cerrar y volver a abrir.
+        </p>
+      )}
+      {shown && (
         <p className="form-error" role="status">
-          {error}
+          {shown}
         </p>
       )}
       <div className="settings-section__actions">
-        {info?.can_install && (
-          <button className="btn btn--primary" onClick={() => setConfirm(true)} disabled={installing}>
-            <Icon name="update" /> Descargar e instalar {info.latest}
-          </button>
+        {phase === "ready" && status?.ready ? (
+          <RestartToUpdate version={status.ready} />
+        ) : (
+          info?.can_install &&
+          !busy && (
+            <button className="btn btn--primary" onClick={() => api.downloadUpdate().catch((e) => setError(String(e)))}>
+              <Icon name="update" /> Bajar {info.latest} en segundo plano
+            </button>
+          )
         )}
-        <button className="btn" onClick={check} disabled={checking || installing}>
-          <Icon name="search" /> {checking ? "Buscando…" : "Buscar actualizaciones"}
+        <button className="btn" onClick={check} disabled={phase === "checking" || phase === "installing"}>
+          <Icon name="search" /> {phase === "checking" ? "Buscando…" : "Buscar actualizaciones"}
         </button>
       </div>
 
@@ -134,36 +134,13 @@ export function UpdateSection() {
                 <span>
                   {p.created} · {KIND[p.kind]}
                 </span>
-                <button className="btn btn--ghost" onClick={() => setRestoring(p)} disabled={installing}>
+                <button className="btn btn--ghost" onClick={() => setRestoring(p)} disabled={busy}>
                   Volver a esta
                 </button>
               </li>
             ))}
           </ul>
         </details>
-      )}
-
-      {confirm && info && (
-        <Modal
-          title={`¿Actualizar a la versión ${info.latest}?`}
-          onClose={() => setConfirm(false)}
-          actions={
-            <>
-              <button className="btn" onClick={() => setConfirm(false)}>
-                Cancelar
-              </button>
-              <button className="btn btn--primary" onClick={install}>
-                Actualizar
-              </button>
-            </>
-          }
-        >
-          <p>
-            Antes se guarda un punto de restauración. Después de bajarla, el video y el seguimiento se
-            detienen y la app se cierra, se instala y se vuelve a abrir sola (un par de minutos).
-          </p>
-          <p className="hint">No actualices con las cámaras al aire.</p>
-        </Modal>
       )}
 
       {restoring && (

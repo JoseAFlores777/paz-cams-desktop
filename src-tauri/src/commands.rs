@@ -14,7 +14,7 @@ use crate::visca::{
     PRESET_SPEED_GENTLE, PRESET_SPEED_NORMAL, ZOOM_SPEED_GENTLE,
 };
 use crate::visca_client::{self, Reply};
-use crate::update::{self, RestorePoint, UpdateInfo};
+use crate::update::{self, RestorePoint, UpdateInfo, UpdateStatus, Updater};
 use crate::{AppState, StartupNotice};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -813,20 +813,36 @@ pub async fn discover_cameras() -> Result<Vec<DiscoveredCamera>, String> {
 
 /// La última versión publicada, comparada con esta.
 #[tauri::command]
-pub async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
-    update::check(&app).await.map_err(|e| format!("{e:#}"))
+pub async fn check_update(app: AppHandle, updater: State<'_, Updater>) -> Result<UpdateInfo, String> {
+    updater.check(&app).await.map_err(|e| format!("{e:#}"))
 }
 
-/// Baja e instala la última versión, con un punto de restauración antes
-/// (con `settings`, los ajustes de la interfaz). En Windows la app se
-/// cierra para instalar y se vuelve a abrir sola; si vuelve, falló.
+/// En qué va la actualización (buscar, bajar, lista para reiniciar).
 #[tauri::command]
-pub async fn install_update(
+pub fn update_status(updater: State<'_, Updater>) -> UpdateStatus {
+    updater.status()
+}
+
+/// Empieza a bajar la última versión en segundo plano; la app sigue
+/// funcionando. El progreso sale en `update-status`.
+#[tauri::command]
+pub fn download_update(app: AppHandle, updater: State<'_, Updater>) {
+    updater.start_download(&app);
+}
+
+/// Instala la versión ya bajada, con un punto de restauración antes (con
+/// `settings`, los ajustes de la interfaz). Solo cuando el operador lo
+/// pide: en Windows la app se cierra para instalar y se vuelve a abrir
+/// sola; si vuelve, falló.
+#[tauri::command]
+pub async fn apply_update(
     settings: serde_json::Value,
     app: AppHandle,
     state: State<'_, AppState>,
+    updater: State<'_, Updater>,
 ) -> Result<(), String> {
-    update::install(&app, &state.db, &state.app_data, settings)
+    updater
+        .apply(&app, &state.db, &state.app_data, settings)
         .await
         .map_err(|e| format!("{e:#}"))
 }

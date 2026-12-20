@@ -223,17 +223,170 @@ fn info_for(current: &str, release: &Release, windows: bool, signed: bool) -> Up
     }
 }
 
-/// Progreso de la descarga (evento `update-progress`).
-#[derive(Clone, Serialize)]
-struct Progress {
-    downloaded: u64,
-    total: Option<u64>,
+/// En qué va la actualización. Vive en Rust, no en la pantalla (José,
+/// 2026-12-20: «cuando salgo de esa pantalla y vuelvo, no me da la barra de
+/// instalación» y «que pueda utilizar la aplicación mientras se está
+/// instalando … que solo me dé un cuadrito de refrescar»). Se baja en
+/// segundo plano mientras la app sigue funcionando; ya bajada, espera a que
+/// el operador toque «Reiniciar y actualizar»: la app nunca se reinicia
+/// sola, para no cortar nada al aire. Cada cambio sale en el evento
+/// `update-status`.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct UpdateStatus {
+    /// "idle", "checking", "downloading", "ready" (bajada, esperando que se
+    /// toque reiniciar), "installing" o "error".
+    pub phase: &'static str,
+    /// Lo último que se supo de las versiones, si se buscó.
+    pub info: Option<UpdateInfo>,
+    /// Bajando: cuánto lleva y de cuánto.
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    /// La versión ya bajada, lista para instalar.
+    pub ready: Option<String>,
+    /// Qué falló, si falló.
+    pub error: Option<String>,
 }
 
-/// Baja e instala la última versión. Antes guarda un punto de restauración
-/// con `settings` (los ajustes de la interfaz). En Windows no vuelve: el
-/// plugin cierra la app para que corra el instalador.
-pub async fn install(app: &AppHandle, db: &Db, app_data: &Path, settings: serde_json::Value) -> Result<()> {
+impl Default for UpdateStatus {
+    fn default() -> Self {
+        Self { phase: "idle", info: None, downloaded: 0, total: None, ready: None, error: None }
+    }
+}
+
+/// Lo bajado, guardado hasta que el operador decida reiniciar.
+struct Downloaded {
+    update: tauri_plugin_updater::Update,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct UpdaterInner {
+    status: UpdateStatus,
+    downloaded: Option<Downloaded>,
+}
+
+/// Cada cuánto, como mucho, se avisa del progreso de la descarga.
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Default)]
+pub struct Updater {
+    inner: std::sync::Arc<parking_lot::Mutex<UpdaterInner>>,
+}
+
+impl Updater {
+    pub fn status(&self) -> UpdateStatus {
+        self.inner.lock().status.clone()
+    }
+
+    fn change(&self, app: &AppHandle, f: impl FnOnce(&mut UpdateStatus)) {
+        let status = {
+            let mut inner = self.inner.lock();
+            f(&mut inner.status);
+            inner.status.clone()
+        };
+        let _ = app.emit("update-status", status);
+    }
+
+    /// Busca la última versión. Mientras se baja o ya está bajada, no
+    /// cambia en qué va: solo lo que se sabe de las versiones.
+    pub async fn check(&self, app: &AppHandle) -> Result<UpdateInfo> {
+        let busy = |p: &str| matches!(p, "downloading" | "ready" | "installing");
+        self.change(app, |s| {
+            if !busy(s.phase) {
+                s.phase = "checking";
+                s.error = None;
+            }
+        });
+        let result = check(app).await;
+        self.change(app, |s| {
+            if let Ok(info) = &result {
+                s.info = Some(info.clone());
+            }
+            if !busy(s.phase) {
+                s.phase = "idle";
+                s.error = result.as_ref().err().map(|e| format!("{e:#}"));
+            }
+        });
+        result
+    }
+
+    /// Empieza a bajar la última versión en segundo plano y vuelve enseguida.
+    /// Si ya se está bajando o ya está lista, no hace nada.
+    pub fn start_download(&self, app: &AppHandle) {
+        {
+            let mut inner = self.inner.lock();
+            if matches!(inner.status.phase, "downloading" | "ready" | "installing") {
+                return;
+            }
+            inner.status.phase = "downloading";
+            inner.status.downloaded = 0;
+            inner.status.total = None;
+            inner.status.error = None;
+        }
+        let _ = app.emit("update-status", self.status());
+        let (me, app) = (self.clone(), app.clone());
+        tauri::async_runtime::spawn(async move {
+            match download(&me, &app).await {
+                Ok(d) => {
+                    let version = d.update.version.clone();
+                    log::info!("Versión {version} bajada: espera a que se toque reiniciar");
+                    me.inner.lock().downloaded = Some(d);
+                    me.change(&app, |s| {
+                        s.phase = "ready";
+                        s.ready = Some(version);
+                    });
+                }
+                Err(e) => {
+                    log::warn!("No se pudo bajar la actualización: {e:#}");
+                    me.change(&app, |s| {
+                        s.phase = "error";
+                        s.error = Some(format!("No se pudo bajar la versión nueva. Nada cambió. {e:#}"));
+                    });
+                }
+            }
+        });
+    }
+
+    /// Instala lo ya bajado: guarda un punto de restauración (con
+    /// `settings`, los ajustes de la interfaz), detiene el video y el
+    /// detector y corre el instalador. En Windows no vuelve: el instalador
+    /// necesita la app cerrada para reemplazar sus archivos, y la vuelve a
+    /// abrir sola.
+    pub async fn apply(&self, app: &AppHandle, db: &Db, app_data: &Path, settings: serde_json::Value) -> Result<()> {
+        let Some(d) = self.inner.lock().downloaded.take() else {
+            bail!("Todavía no hay una versión bajada");
+        };
+        let current = current_version(app);
+        let point = match create_restore_point(db, app_data, &format!("antes-de-v{}", d.update.version), settings) {
+            Ok(p) => p,
+            Err(e) => {
+                // Sigue bajada: se puede volver a intentar.
+                self.inner.lock().downloaded = Some(d);
+                return Err(e);
+            }
+        };
+        log::info!("Actualizando de {current} a {}: punto de restauración {point}", d.update.version);
+        self.change(app, |s| s.phase = "installing");
+        let pending = Pending { from: current, to: d.update.version.clone(), restore_point: point };
+        std::fs::write(app_data.join(PENDING_UPDATE), serde_json::to_string(&pending)?)?;
+        // El instalador reemplaza go2rtc y el detector: no pueden estar
+        // corriendo. Con `.await`: estamos en una tarea async, y el
+        // `stop_sidecars` síncrono (`block_on`) entraba en pánico aquí y cerraba
+        // la app sin instalar (pasó de 0.2.0 a 0.3.0).
+        crate::stop_sidecars_async(app).await;
+        if let Err(e) = d.update.install(&d.bytes) {
+            // No llegó a instalar nada: se vuelve a abrir tal cual, y al abrir
+            // avisa que no se completó.
+            log::error!("No se pudo instalar la actualización: {e:#}");
+            app.restart();
+        }
+        // Fuera de Windows el plugin no cierra la app: se reinicia en la nueva.
+        app.restart();
+    }
+}
+
+/// Baja la última versión (verifica su firma), avisando del progreso.
+async fn download(me: &Updater, app: &AppHandle) -> Result<Downloaded> {
     let current = current_version(app);
     let release = latest_release().await?;
     let info = info_for(&current, &release, cfg!(windows), PUBKEY.is_some_and(|k| !k.is_empty()));
@@ -244,10 +397,6 @@ pub async fn install(app: &AppHandle, db: &Db, app_data: &Path, settings: serde_
         bail!(why);
     }
     let manifest = release.manifest_url.as_deref().expect("revisado en info_for");
-
-    let point = create_restore_point(db, app_data, &format!("antes-de-v{}", release.version), settings)?;
-    log::info!("Actualizando de {current} a {}: punto de restauración {point}", release.version);
-
     let mut builder = app
         .updater_builder()
         .pubkey(PUBKEY.unwrap_or_default())
@@ -265,33 +414,26 @@ pub async fn install(app: &AppHandle, db: &Db, app_data: &Path, settings: serde_
         .ok_or_else(|| anyhow!("El release no trae una versión más nueva para esta computadora"))?;
 
     let mut downloaded = 0u64;
-    let emitter = app.clone();
+    let mut told = std::time::Instant::now() - PROGRESS_EVERY;
+    let (me2, app2) = (me.clone(), app.clone());
     let bytes = update
         .download(
             move |chunk, total| {
                 downloaded += chunk as u64;
-                let _ = emitter.emit("update-progress", Progress { downloaded, total });
+                // Sin el límite serían miles de eventos por segundo.
+                if told.elapsed() >= PROGRESS_EVERY || total == Some(downloaded) {
+                    told = std::time::Instant::now();
+                    me2.change(&app2, |s| {
+                        s.downloaded = downloaded;
+                        s.total = total;
+                    });
+                }
             },
             || {},
         )
         .await
         .context("No se pudo bajar la versión nueva (o su firma no es válida)")?;
-
-    let pending = Pending { from: current, to: update.version.clone(), restore_point: point };
-    std::fs::write(app_data.join(PENDING_UPDATE), serde_json::to_string(&pending)?)?;
-    // El instalador reemplaza go2rtc y el detector: no pueden estar
-    // corriendo. Con `.await`: estamos en una tarea async, y el
-    // `stop_sidecars` síncrono (`block_on`) entraba en pánico aquí y cerraba
-    // la app sin instalar (pasó de 0.2.0 a 0.3.0).
-    crate::stop_sidecars_async(app).await;
-    if let Err(e) = update.install(bytes) {
-        // No llegó a instalar nada: se vuelve a abrir tal cual, y al abrir
-        // avisa que no se completó.
-        log::error!("No se pudo instalar la actualización: {e:#}");
-        app.restart();
-    }
-    // Fuera de Windows el plugin no cierra la app: se reinicia en la nueva.
-    app.restart();
+    Ok(Downloaded { update, bytes })
 }
 
 /// Al abrir: si había una actualización en curso, si se completó.

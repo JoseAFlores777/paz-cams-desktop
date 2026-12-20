@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { api } from "../lib/api";
 import logo from "../assets/logo.png";
@@ -6,21 +6,35 @@ import { Icon } from "./Icon";
 import type { IconName } from "./Icon";
 import { SafeShot } from "./SafeShot";
 import { StartupNotice } from "./StartupNotice";
+import { RestartToUpdate } from "./RestartToUpdate";
+import { percentOf, useUpdateStatus } from "../lib/updates";
 
-/** Al abrir (con unos segundos de margen para no competir con el video),
- *  si hay una versión nueva. Sin internet o sin acceso, nada. */
-function useNewVersion(): string | null {
-  const [latest, setLatest] = useState<string | null>(null);
+/** Cada cuánto se vuelve a buscar una versión nueva con la app abierta. */
+const CHECK_EVERY_MS = 3 * 60 * 60 * 1000;
+
+/** Al abrir (con unos segundos de margen para no competir con el video) y
+ *  cada `CHECK_EVERY_MS`, si hay una versión nueva; si se puede instalar
+ *  desde la app, la baja sola en segundo plano (José, 2026-12-20: «que sea
+ *  transparente … que solo me dé un cuadrito de refrescar»). Instalarla
+ *  queda para cuando el operador toque «Reiniciar y actualizar». Sin
+ *  internet o sin acceso, nada. */
+function useBackgroundUpdate() {
   useEffect(() => {
-    const t = window.setTimeout(() => {
+    const run = () =>
       api
         .checkUpdate()
-        .then((i) => setLatest(i.available ? i.latest : null))
-        .catch(() => setLatest(null));
-    }, 8000);
-    return () => window.clearTimeout(t);
+        .then((i) => {
+          if (i.available && i.can_install) return api.downloadUpdate();
+        })
+        .catch(() => {});
+    const first = window.setTimeout(run, 8000);
+    const every = window.setInterval(run, CHECK_EVERY_MS);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(every);
+    };
   }, []);
-  return latest;
+  return useUpdateStatus();
 }
 
 const LINKS: { to: string; label: string; icon: IconName }[] = [
@@ -33,7 +47,9 @@ export function Layout() {
   const { pathname } = useLocation();
   // La página de una cámara se abre desde En vivo: queda marcado.
   const inLive = pathname.startsWith("/cameras/");
-  const newVersion = useNewVersion();
+  const update = useBackgroundUpdate();
+  const newVersion = update?.info?.available ? update.info.latest : null;
+  const pct = percentOf(update);
 
   return (
     <div className="layout">
@@ -60,7 +76,23 @@ export function Layout() {
             </NavLink>
           ))}
         </nav>
-        {newVersion && (
+        {update?.phase === "ready" && update.ready ? (
+          <div className="new-version new-version--ready">
+            <span className="new-version__text nav-label">Versión {update.ready} lista</span>
+            <RestartToUpdate version={update.ready} className="btn btn--primary btn--small new-version__btn" />
+          </div>
+        ) : update?.phase === "downloading" || update?.phase === "installing" ? (
+          <NavLink
+            to="/settings#actualizaciones"
+            className="new-version"
+            title="Bajando la versión nueva en segundo plano: puedes seguir usando la app"
+          >
+            <Icon name="update" size={16} />
+            <span className="nav-label">
+              {update.phase === "installing" ? "Instalando…" : `Bajando ${newVersion ?? ""}${pct !== null ? ` · ${pct}%` : "…"}`}
+            </span>
+          </NavLink>
+        ) : newVersion && (
           <NavLink
             to="/settings#actualizaciones"
             className="new-version"

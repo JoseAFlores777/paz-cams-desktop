@@ -1338,3 +1338,16 @@ kbd {
   font-size: var(--fs-sm);
 }
 .overview-points__off { color: var(--warn); }
+
+/* Versión nueva ya bajada: el cuadrito para reiniciar cuando se quiera. */
+.sidebar .new-version--ready {
+  display: flex; flex-direction: column; gap: var(--s2); margin: var(--s3) var(--s2) 0; padding: var(--s2);
+  border-radius: var(--radius); font-size: var(--fs-sm); color: var(--brand);
+  background: rgba(var(--brand-rgb), 0.08); border: 1px solid rgba(var(--brand-rgb), 0.4);
+}
+.new-version--ready .new-version__btn { justify-content: center; }
+@media (max-width: 1100px) {
+  .sidebar .new-version--ready { margin: var(--s3) 6px 0; padding: 6px; }
+  .new-version--ready .new-version__text { display: none; }
+  .new-version--ready .new-version__btn { padding: 4px; }
+}

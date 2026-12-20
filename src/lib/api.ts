@@ -14,6 +14,7 @@ import type {
   RestorePoint,
   StartupNotice,
   UpdateInfo,
+  UpdateStatus,
   Webcam,
 } from "../types";
 
@@ -188,9 +189,12 @@ export const api = {
 
   // Actualizaciones
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
-  /** Guarda un punto de restauración con `settings`, baja la versión nueva y
-   *  la instala: en Windows la app se cierra y vuelve a abrir. */
-  installUpdate: (settings: Record<string, string>) => invoke<void>("install_update", { settings }),
+  updateStatus: () => invoke<UpdateStatus>("update_status"),
+  /** Empieza a bajar la versión nueva en segundo plano (vuelve enseguida). */
+  downloadUpdate: () => invoke<void>("download_update"),
+  /** Instala la versión ya bajada, con un punto de restauración con
+   *  `settings`: en Windows la app se cierra y vuelve a abrir. */
+  applyUpdate: (settings: Record<string, string>) => invoke<void>("apply_update", { settings }),
   startupNotice: () => invoke<StartupNotice | null>("startup_notice"),
   listRestorePoints: () => invoke<RestorePoint[]>("list_restore_points"),
   /** Reinicia la app y vuelve la base a ese punto. */
